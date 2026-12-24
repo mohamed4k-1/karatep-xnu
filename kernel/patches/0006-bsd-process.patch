@@ -1589,6 +1589,18 @@ diff --git a/bsd/kern/mach_loader.c b/bsd/kern/mach_loader.c
  #endif
  		}
  		break;
+diff --git a/bsd/kern/syscalls.master b/bsd/kern/syscalls.master
+--- a/bsd/kern/syscalls.master
++++ b/bsd/kern/syscalls.master
+@@ -661,7 +661,7 @@
+ 436	AUE_NULL	ALL	{ int nosys(void); }
+ #endif
+ 437	AUE_NULL	ALL	{ int nosys(void); } { old shared_region_slide_np }
+-438	AUE_NULL	ALL	{ int nosys(void); } { old shared_region_map_and_slide_np }
++438	AUE_NULL	ALL	{ int shared_region_map_and_slide_np(int fd, uint32_t count, const struct shared_file_mapping_np *mappings, uint32_t slide, uint64_t *slide_start, uint32_t slide_size) NO_SYSCALL_STUB; }
+ 439	AUE_NULL	ALL	{ int kas_info(int selector, void *value, size_t *size); }
+ #if CONFIG_MEMORYSTATUS
+ 440	AUE_NULL	ALL	{ int memorystatus_control(uint32_t command, int32_t pid, uint32_t flags, user_addr_t buffer, size_t buffersize); }
 diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
 --- a/bsd/kern/ubc_subr.c
 +++ b/bsd/kern/ubc_subr.c

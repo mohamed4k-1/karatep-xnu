@@ -22,6 +22,75 @@ diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
  				SHARED_REGION_TRACE_ERROR(
  					("shared_region: %p [%d(%s)] map(%p:'%s'): "
  					"not on process' root volume nor preboot volume\n",
+@@ -2346,6 +2358,68 @@ done:
+ 		(uint64_t)uap->mappings_u, kr));
+ 
+ 	return kr;
++}
++
++/*
++ * Legacy iOS 13 (syscall 438) shim: translate shared_region_map_and_slide_np()
++ * into _shared_region_map_and_slide() so plain-arm64 iOS 13.7 dyld can map its
++ * dyld_shared_cache_arm64 on Darwin 26 XNU.
++ */
++int
++shared_region_map_and_slide_np(
++	struct proc                                *p,
++	struct shared_region_map_and_slide_np_args *uap,
++	__unused int                               *retvalp)
++{
++	struct shared_file_np sf;
++	struct shared_file_mapping_np *old_m = NULL;
++	struct shared_file_mapping_slide_np *new_m = NULL;
++	uint32_t count = uap->count;
++	int kr = 0;
++
++	if (count == 0) {
++		return 0;
++	}
++	if (count > SFM_MAX) {
++		return EINVAL;
++	}
++	old_m = kalloc_data(count * sizeof(old_m[0]), Z_WAITOK);
++	new_m = kalloc_data(count * sizeof(new_m[0]), Z_WAITOK | Z_ZERO);
++	if (old_m == NULL || new_m == NULL) {
++		kr = ENOMEM;
++		goto out;
++	}
++	kr = copyin(uap->mappings, old_m, count * sizeof(old_m[0]));
++	if (kr != 0) {
++		goto out;
++	}
++	sf.sf_fd = uap->fd;
++	sf.sf_mappings_count = count;
++	sf.sf_slide = uap->slide;
++	for (uint32_t i = 0; i < count; i++) {
++		new_m[i].sms_address = old_m[i].sfm_address;
++		new_m[i].sms_size = old_m[i].sfm_size;
++		new_m[i].sms_file_offset = old_m[i].sfm_file_offset;
++		new_m[i].sms_max_prot = old_m[i].sfm_max_prot;
++		new_m[i].sms_init_prot = old_m[i].sfm_init_prot;
++		if (old_m[i].sfm_max_prot & VM_PROT_SLIDE) {
++			new_m[i].sms_slide_start = uap->slide_start;
++			new_m[i].sms_slide_size = uap->slide_size;
++		}
++	}
++	kr = _shared_region_map_and_slide(p, 1, &sf, count, new_m);
++	if (kr != 0) {
++		printf("shared_region(438): %s[%d] fd=%d cnt=%u slide=0x%x -> kr=%d\n",
++		    p->p_comm, proc_getpid(p), uap->fd, count, uap->slide, kr);
++	}
++out:
++	if (old_m != NULL) {
++		kfree_data(old_m, count * sizeof(old_m[0]));
++	}
++	if (new_m != NULL) {
++		kfree_data(new_m, count * sizeof(new_m[0]));
++	}
++	return kr;
+ }
+ 
+ 
 diff --git a/osfmk/mach/shared_region.h b/osfmk/mach/shared_region.h
 --- a/osfmk/mach/shared_region.h
 +++ b/osfmk/mach/shared_region.h
