@@ -1,0 +1,18 @@
+/dts-v1/;
+
+// Qualcomm MSM8937 (Snapdragon 430): 8x Cortex-A53 ARMv8.0-A, GICv2 (qcom,msm-qgic2), 19.2 MHz timer.
+/ {
+	name = "msm8937";
+	description = "Qualcomm MSM8937";
+
+	platform {
+		io-base = <0x0b000000>;
+		io-size = <0x01000000>;
+		gic-dist = <0x0b000000>;
+		gic-redist = <0x0b002000>;
+		uart = <0x078b0000>;            // blsp1_uart2 (msm-uartdm-v1.4, not PL011)
+		cores = <8>;
+		core-shift = <0>;
+		psci = "smc";
+	};
+};

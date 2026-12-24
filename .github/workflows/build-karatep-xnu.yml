@@ -1,0 +1,90 @@
+name: build-karatep-xnu
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ karatep-m1 ]
+
+permissions:
+  contents: read
+
+jobs:
+  build-xnu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          path: hakios
+
+      - name: Install build dependencies (free ubuntu-24.04)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q \
+            build-essential git curl clang lld python3 perl xz-utils \
+            flex bison m4 autoconf automake gawk \
+            clang-20 lld-20 llvm-20
+
+      - name: Cache iPhoneOS16.5.sdk
+        id: cache-sdk
+        uses: actions/cache@v4
+        with:
+          path: sdks/iPhoneOS16.5.sdk
+          key: theos-iphoneos-16.5-sdk-v1
+
+      - name: Fetch iPhoneOS16.5.sdk (sparse)
+        if: steps.cache-sdk.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks sdks
+          git -C sdks sparse-checkout set iPhoneOS16.5.sdk
+
+      - name: Verify XNU patches assemble cleanly
+        working-directory: hakios
+        run: kernel/verify.sh
+
+      - name: Validate board files
+        working-directory: hakios
+        run: python3 tools/boards.py check
+
+      - name: Build XNU kernel (ARMv8.0-A, 4K pages, GICv2, RGB24 console)
+        working-directory: hakios
+        env:
+          BUILD_CONFIG: build.config.arm64.llvm
+          KCONFIG_FRAGMENTS: bringup
+          XNU_CPU_FLAGS: ""
+          XNU_CLANG_DIR: /usr/lib/llvm-20/bin
+          DARWIN_SDK: ${{ github.workspace }}/sdks/iPhoneOS16.5.sdk
+        run: |
+          set -euo pipefail
+          kernel/build.sh -j"$(nproc)"
+          ls -lh ../xnu-12377-hakios/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837 || \
+            ls -lh ../xnu-12377-hakios/BUILD/obj/mach.development.bcm2837
+
+      - name: Build lk2nd_shim and pack boot-xnu.img
+        working-directory: hakios
+        env:
+          LLVM_BIN: /usr/lib/llvm-20/bin
+        run: |
+          set -euo pipefail
+          arch/arm64/boot/lk2nd_shim/build.sh
+          KERNEL=$(ls ../xnu-12377-hakios/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837 ../xnu-12377-hakios/BUILD/obj/mach.development.bcm2837 2>/dev/null | head -n 1)
+          echo "Using kernel: $KERNEL"
+          python3 arch/arm64/boot/lk2nd_shim/pack_bootimg.py \
+            --shim arch/arm64/boot/lk2nd_shim/build/shim.bin \
+            --kernel "$KERNEL" \
+            --out "$RUNNER_TEMP/boot-xnu.img"
+          cp "$KERNEL" "$RUNNER_TEMP/mach.development.bcm2837"
+          ls -lh "$RUNNER_TEMP/boot-xnu.img" "$RUNNER_TEMP/mach.development.bcm2837"
+
+      - name: Upload build artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: karatep-xnu-m1
+          path: |
+            ${{ runner.temp }}/boot-xnu.img
+            ${{ runner.temp }}/mach.development.bcm2837
+            xnu-12377-hakios-deps/build.log
+            xnu-12377-hakios-deps/exporthdrs.log
+          if-no-files-found: ignore

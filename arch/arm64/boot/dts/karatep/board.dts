@@ -1,0 +1,18 @@
+/dts-v1/;
+
+// Lenovo K6 Note (K53a48 / karatep), Qualcomm MSM8937 (8x Cortex-A53 ARMv8.0-A, 3 GiB RAM, lk2nd).
+/ {
+	name = "karatep";
+	description = "Lenovo K6 Note (MSM8937)";
+	soc = "msm8937";
+	features = <>;
+
+	// No backlight/panel control in XNU yet; simplefb r8g8b8 console is driven by lk2nd_shim + hakios_fb24.
+	backlight {
+		type = "soft";
+	};
+
+	loader {
+		fb-base = <0x90001000>;
+	};
+};
