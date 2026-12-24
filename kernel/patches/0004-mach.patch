@@ -155,6 +155,15 @@ diff --git a/osfmk/ipc/ipc_policy.c b/osfmk/ipc/ipc_policy.c
  #include <ipc/ipc_service_port.h>
  #include <ipc/port.h>
  
+@@ -75,7 +76,7 @@
+ 
+ #if IPC_HAS_LEGACY_MACH_MSG_TRAP
+ #if DEVELOPMENT || DEBUG
+-static TUNABLE(bool, allow_legacy_mach_msg, "allow_legacy_mach_msg", false);
++static TUNABLE(bool, allow_legacy_mach_msg, "allow_legacy_mach_msg", true);
+ #endif /* DEVELOPMENT || DEBUG */
+ #endif /* IPC_HAS_LEGACY_MACH_MSG_TRAP */
+ 
 @@ -2031,6 +2032,28 @@ ipc_sec_policy_configs_validate(void)
  STARTUP(TUNABLES, STARTUP_RANK_LAST, ipc_sec_policy_configs_validate);
  #endif /* DEVELOPMENT || DEBUG */
@@ -184,6 +193,18 @@ diff --git a/osfmk/ipc/ipc_policy.c b/osfmk/ipc/ipc_policy.c
  ipc_sec_policy_config_t*
  ipc_sec_policy_config_get(ipc_sec_policy_t p)
  {
+diff --git a/osfmk/ipc/ipc_policy.h b/osfmk/ipc/ipc_policy.h
+--- a/osfmk/ipc/ipc_policy.h
++++ b/osfmk/ipc/ipc_policy.h
+@@ -56,7 +56,7 @@
+ #if XNU_TARGET_OS_OSX
+ #define IPC_HAS_LEGACY_MACH_MSG_TRAP    1
+ #else
+-#define IPC_HAS_LEGACY_MACH_MSG_TRAP    0
++#define IPC_HAS_LEGACY_MACH_MSG_TRAP    1
+ #endif /* XNU_TARGET_OS_OSX */
+ 
+ /*!
 diff --git a/osfmk/ipc/mach_port.c b/osfmk/ipc/mach_port.c
 --- a/osfmk/ipc/mach_port.c
 +++ b/osfmk/ipc/mach_port.c
