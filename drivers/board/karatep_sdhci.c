@@ -89,11 +89,15 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 #define SDHCI_CMD_INHIBIT       (1u << 0)
 #define SDHCI_DATA_INHIBIT      (1u << 1)
 #define SDHCI_TRNS_READ         (1u << 4)
+#define SDHCI_CMD_RESP_NONE     (0u << 0)
+#define SDHCI_CMD_RESP_LONG     (1u << 0)
 #define SDHCI_CMD_RESP_SHORT    (2u << 0)
 #define SDHCI_CMD_RESP_BUSY     (3u << 0)
 #define SDHCI_CMD_CRC           (1u << 3)
 #define SDHCI_CMD_INDEX         (1u << 4)
 #define SDHCI_CMD_DATA          (1u << 5)
+#define SDHCI_VSPEC_HS_MASK     0x003c0302u /* HC_SELECT_IN_EN/MASK | HC_MCLK_SEL | CLK_PWRSAVE */
+#define SDHCI_VSPEC_IO_18V      0x00018000u /* IO_PAD_PWR_SWITCH_EN | IO_PAD_PWR_SWITCH */
 
 #define SDHCI_INT_RESPONSE      (1u << 0)
 #define SDHCI_INT_DATA_END      (1u << 1)
@@ -208,9 +212,42 @@ klog_msg(const char *s)
 	loader_log_line(s);
 }
 
-/* Send a non-data R1/R1b command (e.g. CMD13 SEND_STATUS, CMD7 SELECT_CARD). */
+static void
+sdhci_ack_pwrctl(void)
+{
+	uint32_t st = mmio_r32(sdhc1_core_va, SDHC_CORE_PWRCTL_STATUS);
+	if ((st & 0x0fu) != 0) {
+		uint32_t ack = ((st & 0x03u) ? 0x1u : 0u) | ((st & 0x0cu) ? 0x4u : 0u);
+		mmio_w32(sdhc1_core_va, SDHC_CORE_PWRCTL_CLEAR, st & 0x0fu);
+		mmio_w32(sdhc1_core_va, SDHC_CORE_PWRCTL_CTL, ack);
+		__asm__ volatile ("dsb sy" ::: "memory");
+	}
+}
+
+static uint32_t
+sdhci_set_clk_div(uint32_t div_n, uint32_t tout)
+{
+	/* SDHCI v3: divider = 2 * div_n (0 => 1). Bits 15:8 = div[7:0], bits 7:6 = div[9:8]. */
+	uint32_t clk = ((div_n & 0xffu) << 8) | (((div_n >> 8) & 0x3u) << 6) | SDHCI_CLK_INT_EN;
+	mmio_w32(sdhc1_va, SDHCI_CLK_CTRL_W, (tout << 16) | clk);
+	__asm__ volatile ("dsb sy" ::: "memory");
+	uint64_t until = cntvct_deadline_ms(50);
+	while ((mmio_r32(sdhc1_va, SDHCI_CLK_CTRL_W) & SDHCI_CLK_INT_STABLE) == 0) {
+		if (__builtin_arm_rsr64("CNTVCT_EL0") >= until) {
+			break;
+		}
+		__asm__ volatile ("yield");
+	}
+	clk = (mmio_r32(sdhc1_va, SDHCI_CLK_CTRL_W) & 0xffffu) | SDHCI_CLK_SD_EN;
+	mmio_w32(sdhc1_va, SDHCI_CLK_CTRL_W, (tout << 16) | clk);
+	__asm__ volatile ("dsb sy" ::: "memory");
+	spin_ms(2);
+	return mmio_r32(sdhc1_va, SDHCI_CLK_CTRL_W) & 0xffffu;
+}
+
+/* Send a non-data command (R0/R1/R1b/R2/R3). */
 static int
-emmc_send_r1_diag(uint16_t cmd, uint32_t arg, uint16_t resp_flags, struct sdhci_diag *d)
+emmc_send_cmd_diag(uint16_t cmd, uint32_t arg, uint16_t cmd_flags, struct sdhci_diag *d)
 {
 	uint64_t t0 = __builtin_arm_rsr64("CNTVCT_EL0");
 	uint64_t until;
@@ -248,8 +285,7 @@ emmc_send_r1_diag(uint16_t cmd, uint32_t arg, uint16_t resp_flags, struct sdhci_
 	mmio_w32(sdhc1_va, SDHCI_INT_ENABLE, SDHCI_INT_ENABLE_MASK);
 	mmio_w32(sdhc1_va, SDHCI_ARGUMENT, arg);
 	__asm__ volatile ("dsb sy" ::: "memory");
-	mmio_w16(sdhc1_va, SDHCI_COMMAND, ((uint16_t)cmd << 8) | SDHCI_CMD_INDEX |
-	    SDHCI_CMD_CRC | resp_flags);
+	mmio_w16(sdhc1_va, SDHCI_COMMAND, ((uint16_t)cmd << 8) | cmd_flags);
 	__asm__ volatile ("dsb sy" ::: "memory");
 
 	d->step = 2;
@@ -282,6 +318,98 @@ emmc_send_r1_diag(uint16_t cmd, uint32_t arg, uint16_t resp_flags, struct sdhci_
 		}
 		__asm__ volatile ("yield");
 	}
+}
+
+static int
+emmc_send_r1_diag(uint16_t cmd, uint32_t arg, uint16_t resp_flags, struct sdhci_diag *d)
+{
+	return emmc_send_cmd_diag(cmd, arg, SDHCI_CMD_INDEX | SDHCI_CMD_CRC | resp_flags, d);
+}
+
+static int
+emmc_reinit_low_speed(void)
+{
+	char line[160];
+	struct sdhci_diag d;
+	uint32_t orig_vspec = mmio_r32(sdhc1_va, SDHCI_VENDOR_SPEC);
+
+	klog_msg("sdhc1: trying clean SW_RESET_ALL + 390kHz 1-bit RO init\n");
+	sdhci_swreset_lines(SDHCI_SWRST_ALL);
+	mmio_w32(sdhc1_core_va, SDHC_CORE_HC_MODE,
+	    mmio_r32(sdhc1_core_va, SDHC_CORE_HC_MODE) | HC_MODE_EN);
+	__asm__ volatile ("dsb sy" ::: "memory");
+	sdhci_ack_pwrctl();
+
+	/* Drop HS200/HS400 select & MCLK_SEL & PWRSAVE, keep 1.8V IO pad switch */
+	uint32_t vspec = (orig_vspec & ~SDHCI_VSPEC_HS_MASK) | SDHCI_VSPEC_IO_18V;
+	mmio_w32(sdhc1_va, SDHCI_VENDOR_SPEC, vspec);
+	mmio_w32(sdhc1_va, SDHCI_HOST_CTRL_W, (SDHCI_PWR_180 | SDHCI_PWR_ON) << 8);
+	mmio_w32(sdhc1_va, SDHCI_HOST_CTRL2_W, 0);
+	mmio_w32(sdhc1_va, SDHCI_INT_SIGNAL, 0);
+	mmio_w32(sdhc1_va, SDHCI_INT_ENABLE, SDHCI_INT_ENABLE_MASK);
+	__asm__ volatile ("dsb sy" ::: "memory");
+	spin_ms(5);
+	sdhci_ack_pwrctl();
+	uint32_t clk = sdhci_set_clk_div(256u, 0x0eu);
+	snprintf(line, sizeof(line), "sdhc1: reset ok vspec=0x%x clk=0x%04x ps=0x%08x\n",
+	    mmio_r32(sdhc1_va, SDHCI_VENDOR_SPEC), clk, mmio_r32(sdhc1_va, SDHCI_PRESENT_STATE));
+	klog_msg(line);
+
+	/* CMD0: GO_IDLE_STATE */
+	int e = emmc_send_cmd_diag(0, 0, SDHCI_CMD_RESP_NONE, &d);
+	snprintf(line, sizeof(line), "sdhc1: C0  e=%d st=0x%x ps=0x%08x %uus\n", e, d.st, d.ps, d.us);
+	klog_msg(line);
+	if (e != 0) {
+		return e;
+	}
+	spin_ms(10);
+
+	/* CMD1: SEND_OP_COND (poll up to ~1s until OCR bit 31 busy=1) */
+	uint32_t ocr = 0;
+	for (int i = 0; i < 100; i++) {
+		e = emmc_send_cmd_diag(1, 0x40ff8080u, SDHCI_CMD_RESP_SHORT, &d);
+		if (e != 0) {
+			break;
+		}
+		ocr = d.r0;
+		if (ocr & 0x80000000u) {
+			break;
+		}
+		spin_ms(10);
+	}
+	snprintf(line, sizeof(line), "sdhc1: C1  e=%d ocr=0x%08x st=0x%x %uus\n", e, ocr, d.st, d.us);
+	klog_msg(line);
+	if (e != 0 || (ocr & 0x80000000u) == 0) {
+		return e ? e : ETIMEDOUT;
+	}
+
+	/* CMD2: ALL_SEND_CID (R2) */
+	e = emmc_send_cmd_diag(2, 0, SDHCI_CMD_CRC | SDHCI_CMD_RESP_LONG, &d);
+	if (e != 0) {
+		snprintf(line, sizeof(line), "sdhc1: C2  e=%d st=0x%x ps=0x%08x\n", e, d.st, d.ps);
+		klog_msg(line);
+		return e;
+	}
+	/* CMD3: SET_RELATIVE_ADDR (RCA=1) */
+	e = emmc_send_r1_diag(3, 0x00010000u, SDHCI_CMD_RESP_SHORT, &d);
+	if (e != 0) {
+		snprintf(line, sizeof(line), "sdhc1: C3  e=%d st=0x%x r0=0x%x\n", e, d.st, d.r0);
+		klog_msg(line);
+		return e;
+	}
+	/* CMD7: SELECT_CARD (RCA=1) -> TRAN state */
+	e = emmc_send_r1_diag(7, 0x00010000u, SDHCI_CMD_RESP_BUSY, &d);
+	if (e != 0) {
+		snprintf(line, sizeof(line), "sdhc1: C7  e=%d st=0x%x r0=0x%x\n", e, d.st, d.r0);
+		klog_msg(line);
+		return e;
+	}
+	/* CMD16: SET_BLOCKLEN 512 */
+	e = emmc_send_r1_diag(16, SECTOR_SIZE, SDHCI_CMD_RESP_SHORT, &d);
+	snprintf(line, sizeof(line), "sdhc1: C16 e=%d r0=0x%08x cs=%u (READY!)\n",
+	    e, d.r0, (d.r0 >> 9) & 0xfu);
+	klog_msg(line);
+	return e;
 }
 
 /* Read a single 512-byte sector from eMMC via SDHCI PIO CMD17 (read-only). */
@@ -960,21 +1088,10 @@ hakios_karatep_sdhci_init(void)
 		klog_msg(line);
 	}
 
-	/* M7 showed eMMC responded r0=0x00000700 (cs=3 = STANDBY).
-	 * Send CMD7 (SELECT_CARD, RCA=1) to enter TRANSFER state (cs=4) before CMD17. */
-	if (card_state == 3u) {
-		int c7 = emmc_send_r1_diag(7, 0x00010000u, SDHCI_CMD_RESP_BUSY, &d);
-		snprintf(line, sizeof(line), "sdhc1: C7(1)  e=%d s=%d st=0x%x/0x%x ps=0x%08x r0=0x%08x %uus\n",
-		    c7, d.step, d.st, d.st_end, d.ps, d.r0, d.us);
-		klog_msg(line);
-		if (mmio_r32(sdhc1_va, SDHCI_PRESENT_STATE) & (SDHCI_CMD_INHIBIT | SDHCI_DATA_INHIBIT)) {
-			sdhci_swreset_lines(SDHCI_SWRST_CMD | SDHCI_SWRST_DATA);
-		}
-		int c13b = emmc_send_r1_diag(13, 0x00010000u, SDHCI_CMD_RESP_SHORT, &d);
-		card_state = (d.r0 >> 9) & 0xfu;
-		snprintf(line, sizeof(line), "sdhc1: C13b   e=%d s=%d st=0x%x/0x%x ps=0x%08x r0=0x%08x cs=%u %uus\n",
-		    c13b, d.step, d.st, d.st_end, d.ps, d.r0, card_state, d.us);
-		klog_msg(line);
+	/* M9 showed vspec=0x00358b1c (HS400 SELECT_IN=6, MCLK_SEL=3) + hc2=0x0003 (HS200)
+	 * stalls CMD_INHIBIT forever with st=0. Try clean 1-bit 390kHz RO init if C13 fails. */
+	if (c13 != 0) {
+		(void)emmc_reinit_low_speed();
 	}
 
 	if (mmio_r32(sdhc1_va, SDHCI_PRESENT_STATE) & (SDHCI_CMD_INHIBIT | SDHCI_DATA_INHIBIT)) {
@@ -991,6 +1108,8 @@ hakios_karatep_sdhci_init(void)
 		    sec[0], sec[1], sec[2], sec[3]);
 		klog_msg(line);
 	} else {
+		/* Bump eMMC clock from 390kHz init to ~25MHz (div_n=4) for fast GPT/RO reads */
+		(void)sdhci_set_clk_div(4u, 0x0eu);
 		uint64_t last_usable = rd_le64(sec + 48);
 		uint64_t part_lba = rd_le64(sec + 72);
 		uint32_t nparts = rd_le32(sec + 80);
