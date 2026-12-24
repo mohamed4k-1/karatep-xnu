@@ -33,6 +33,7 @@ extern void hakios_backlight_init(void);        /* bsd/dev/board/backlight.c */
 extern void hakios_thermal_init(void);          /* bsd/dev/board/thermal.c */
 extern void hakios_imu_init(void);              /* bsd/dev/board/imu.c */
 extern void hakios_rtc_init(void);              /* bsd/dev/board/rtc.c */
+extern void hakios_karatep_sdhci_init(void);    /* bsd/dev/board/karatep_sdhci.c */
 
 /* The touch screen: the driver of the controller this board has, if it lists one. */
 static void
@@ -162,6 +163,7 @@ hakios_drivers_init(void)
 	if (CONFIG_SPARSE_IMAGE) {
 		hakios_sparse_init();  /* /dev/rsp0: part of an image too big to hold */
 	}
+	hakios_karatep_sdhci_init();  /* boot-arg sdhci_msm=1: karatep RO eMMC/SD/ft5x06 probes */
 #if APFS
 	if (CONFIG_APFS_CHECK) {
 		hakios_apfs_check_init();  /* mounts and walks /dev/rvblk0 once userland has /private/var up */
