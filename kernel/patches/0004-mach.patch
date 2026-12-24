@@ -196,7 +196,7 @@ diff --git a/osfmk/ipc/ipc_policy.c b/osfmk/ipc/ipc_policy.c
 diff --git a/osfmk/ipc/ipc_policy.h b/osfmk/ipc/ipc_policy.h
 --- a/osfmk/ipc/ipc_policy.h
 +++ b/osfmk/ipc/ipc_policy.h
-@@ -56,7 +56,7 @@
+@@ -56,7 +56,7 @@ __exported_push_hidden
  #if XNU_TARGET_OS_OSX
  #define IPC_HAS_LEGACY_MACH_MSG_TRAP    1
  #else
