@@ -155,7 +155,7 @@ diff --git a/osfmk/ipc/ipc_policy.c b/osfmk/ipc/ipc_policy.c
  #include <ipc/ipc_service_port.h>
  #include <ipc/port.h>
  
-@@ -75,7 +76,7 @@
+@@ -75,7 +76,7 @@ extern const vm_size_t  ipc_kmsg_max_vm_space;
  
  #if IPC_HAS_LEGACY_MACH_MSG_TRAP
  #if DEVELOPMENT || DEBUG
