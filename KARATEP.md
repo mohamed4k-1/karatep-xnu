@@ -11,6 +11,7 @@ Apple's open-source **`xnu-12377.121.6` (Darwin 26)** booting **natively on real
 | **M3 — 8× A53 SMP** | ✅ Working | `PSCI=0x10000`, all 8 Cortex-A53 cores **`RUNNING (RRRRRRRR)`** (`0x100..0x103`, `0x000..0x003`), `mach 5000` (`14,408 ns/msg`, ~69.4k msgs/s) |
 | **M4 — Clean Console + 8-Core Benchmarks** | ✅ Working | Zero demand-paging spam, **`threads 8`: `1342 ms → 336 ms` (4.0× speedup!)**, **`locks 4`: `800,000/800,000` (15,431 kernel waits, `108 ms`)**, **`mach 5000`: `14,480 ns/msg`**, **`memory 16`: `101 ms`** |
 | **M5 — Virtual Timer Fix (`PPI 4 = INTID 20`)** | ✅ Working | **`sleep 1` → `uptime: up 0 min 1 s`**, stock `threads 8` (`1353 ms → 338 ms`, **4.0×!**), stock `locks 4` (`800,000/800,000`, `100 ms`), **full preemptive 8× A53 scheduling!** |
+| **M6b — GCC-Guarded Storage/Touch Probes** | ✅ Working | `sdcc1_ahb=0x2000cff1`, `apps=0x00004ff1`, `sdcc2_ahb=0x8000cff0` (`CLK_OFF=1` safely skipped), `sdhc2 cd_gpio67=1 (empty)`, `sdhc1 ver=0x4d02 state=0x01f80000` (`CMD17` `err=60` being diagnosed in M7), `ft5x06` `SDA=1 SCL=1 RST(g64)=0` (active-low reset release added in M7) |
 | **iOS 13.7 Stage A (local IPSW)** | ✅ Working | Real Apple `iOS 13.7 (17H35)` `/usr/lib/dyld` + `/bin/ps` + `/bin/df` execute natively via `execve` (plain `arm64`, zero PAC) and cleanly report `dyld cache load error: shared cache file open() failed` — only `dyld_shared_cache_arm64` (`1.64 GiB`) missing! |
 
 ## Key Hardware Map (`msm8937-lenovo-karatep.dts`)
@@ -20,7 +21,7 @@ Apple's open-source **`xnu-12377.121.6` (Darwin 26)** booting **natively on real
 | SoC / CPUs | Qualcomm MSM8937, 8× Cortex-A53 (`ARMv8.0-A`, `4K` pages, no `FEAT_PAN`, no `LSE`, no `PAC`) |
 | Cluster MPIDRs | Boot core `0x100`; cluster 1 (`1.4 GHz`): `0x100..0x103`; cluster 0 (`1.1 GHz`): `0x000..0x003` |
 | Interrupt controller | `GICv2` (`qcom,msm-qgic2`): `GICD=0x0b000000` (`0x1000`), `GICC=0x0b002000` (`0x1000`) |
-| Timer | ARM Generic Timer `19.2 MHz`, virtual timer PPI `27` |
+| Timer | ARM Generic Timer `19.2 MHz`, virtual timer `GIC_PPI 4` (`INTID 20`) |
 | Framebuffer | `simplefb` `0x90001000`, `1080×1920`, `r8g8b8` (24-bit), `stride=3240` |
 | Touchscreen | `edt,edt-ft5306` on `blsp1_i2c3` (`0x38`), `INT=gpio65` (falling), `RST=gpio64` (active-low), `vcc=pm8937_l10`, `iovcc=pm8937_l5`, `1080×1920`, capacitive keys `APPSELECT=200`, `HOME=500`, `BACK=800` at `y=2040` |
 | XNU DRAM Window | `physBase=0xA0000000` (`1 GiB` default, safely clear of TZ/modem/ADSP/FB below `0x90600000`) |

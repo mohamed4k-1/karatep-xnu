@@ -29,6 +29,8 @@ extern void loader_log_line(const char *line);
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 
 /* msm8937.dtsi verified addresses */
+#define SDHC1_CORE_BASE         0x07824000ULL
+#define SDHC1_CORE_SIZE         0x0100ULL
 #define SDHC1_HC_BASE           0x07824900ULL
 #define SDHC2_HC_BASE           0x07864900ULL
 #define SDHC_HC_SIZE            0x0500ULL
@@ -42,6 +44,12 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 #define GCC_CBCR_ENABLE         (1u << 0)
 #define GCC_CBCR_CLK_OFF        (1u << 31)
 
+/* SDHCI core (MCI) registers */
+#define SDHC_CORE_POWER         0x00
+#define SDHC_CORE_CLOCK         0x04
+#define SDHC_CORE_STATUS        0x34
+#define SDHC_CORE_HC_MODE       0x78
+
 /* SDHCI registers */
 #define SDHCI_BLOCK_SIZE        0x04
 #define SDHCI_BLOCK_COUNT       0x06
@@ -51,9 +59,20 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 #define SDHCI_RESPONSE          0x10
 #define SDHCI_BUFFER            0x20
 #define SDHCI_PRESENT_STATE     0x24
+#define SDHCI_HOST_CTRL_W       0x28 /* byte0=HOST_CTRL, byte1=PWR_CTRL, byte2=BGAP, byte3=WAKE */
+#define SDHCI_CLK_CTRL_W        0x2c /* half0=CLK_CTRL, byte2=TIMEOUT_CTRL, byte3=SW_RESET */
 #define SDHCI_INT_STATUS        0x30
 #define SDHCI_INT_ENABLE        0x34
+#define SDHCI_INT_SIGNAL        0x38
+#define SDHCI_HOST_CTRL2_W      0x3c /* half0=ACMD12_ERR, half1=HOST_CTRL2 */
 #define SDHCI_HOST_VERSION      0xfe
+
+#define SDHCI_CLK_INT_EN        (1u << 0)
+#define SDHCI_CLK_INT_STABLE    (1u << 1)
+#define SDHCI_CLK_SD_EN         (1u << 2)
+#define SDHCI_HOST_DMA_MASK     (0x18u)
+#define SDHCI_PWR_ON            (1u << 0)
+#define SDHCI_PWR_180           (5u << 1)
 
 #define SDHCI_CMD_INHIBIT       (1u << 0)
 #define SDHCI_DATA_INHIBIT      (1u << 1)
@@ -67,6 +86,7 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 #define SDHCI_INT_DATA_END      (1u << 1)
 #define SDHCI_INT_DATA_AVAIL    (1u << 5)
 #define SDHCI_INT_ERROR         (1u << 15)
+#define SDHCI_INT_ENABLE_MASK   0x01ff00ffu
 
 #define SECTOR_SIZE             512u
 
@@ -84,12 +104,39 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 #define PIN_SD2_CD              67u
 #define FT5X06_ADDR             0x38u
 
-static vm_offset_t sdhc1_va, sdhc2_va, tlmm_va;
+static vm_offset_t sdhc1_va, sdhc1_core_va, sdhc2_va, tlmm_va;
 static LCK_GRP_DECLARE(emmc_lck_grp, "karatep_emmc");
 static lck_mtx_t emmc_lock;
 static bool emmc_ready;
 static uint64_t emmc_sectors;
 static int emmc_bmajor = -1, emmc_cmajor = -1;
+
+struct sdhci_diag {
+	int step;       /* 1=inhibit, 2=resp, 3=data_avail, 4=data_end */
+	uint32_t st;
+	uint32_t ps;
+	uint32_t r0;
+	uint32_t words;
+};
+
+static uint64_t
+cntvct_deadline_ms(uint32_t ms)
+{
+	uint64_t f = __builtin_arm_rsr64("CNTFRQ_EL0");
+	if (f == 0) {
+		f = 19200000ULL;
+	}
+	return __builtin_arm_rsr64("CNTVCT_EL0") + (f * (uint64_t)ms) / 1000ULL;
+}
+
+static void
+spin_ms(uint32_t ms)
+{
+	uint64_t until = cntvct_deadline_ms(ms);
+	while (__builtin_arm_rsr64("CNTVCT_EL0") < until) {
+		__asm__ volatile ("yield");
+	}
+}
 
 static inline uint32_t
 mmio_r32(vm_offset_t base, uint32_t off)
@@ -121,31 +168,102 @@ klog_msg(const char *s)
 	loader_log_line(s);
 }
 
+/* Send a non-data R1 command (e.g. CMD13 SEND_STATUS) to probe eMMC state. */
+static int
+emmc_send_r1_diag(uint16_t cmd, uint32_t arg, struct sdhci_diag *d)
+{
+	uint64_t until;
+
+	d->step = 1;
+	d->st = 0;
+	d->ps = mmio_r32(sdhc1_va, SDHCI_PRESENT_STATE);
+	d->r0 = 0;
+	d->words = 0;
+
+	if (sdhc1_va == 0) {
+		return ENXIO;
+	}
+	until = cntvct_deadline_ms(50);
+	while (mmio_r32(sdhc1_va, SDHCI_PRESENT_STATE) & SDHCI_CMD_INHIBIT) {
+		if (__builtin_arm_rsr64("CNTVCT_EL0") >= until) {
+			d->ps = mmio_r32(sdhc1_va, SDHCI_PRESENT_STATE);
+			d->st = mmio_r32(sdhc1_va, SDHCI_INT_STATUS);
+			return ETIMEDOUT;
+		}
+		__asm__ volatile ("yield");
+	}
+
+	mmio_w32(sdhc1_va, SDHCI_INT_STATUS, 0xffffffffu);
+	mmio_w32(sdhc1_va, SDHCI_INT_ENABLE, SDHCI_INT_ENABLE_MASK);
+	mmio_w32(sdhc1_va, SDHCI_ARGUMENT, arg);
+	mmio_w16(sdhc1_va, SDHCI_COMMAND, ((uint16_t)cmd << 8) | SDHCI_CMD_INDEX |
+	    SDHCI_CMD_CRC | SDHCI_CMD_RESP_SHORT);
+
+	d->step = 2;
+	until = cntvct_deadline_ms(50);
+	for (;;) {
+		uint32_t st = mmio_r32(sdhc1_va, SDHCI_INT_STATUS);
+		d->st = st;
+		if (st & SDHCI_INT_ERROR) {
+			d->ps = mmio_r32(sdhc1_va, SDHCI_PRESENT_STATE);
+			d->r0 = mmio_r32(sdhc1_va, SDHCI_RESPONSE);
+			mmio_w32(sdhc1_va, SDHCI_INT_STATUS, st);
+			return EIO;
+		}
+		if (st & SDHCI_INT_RESPONSE) {
+			d->r0 = mmio_r32(sdhc1_va, SDHCI_RESPONSE);
+			d->ps = mmio_r32(sdhc1_va, SDHCI_PRESENT_STATE);
+			mmio_w32(sdhc1_va, SDHCI_INT_STATUS, SDHCI_INT_RESPONSE);
+			return 0;
+		}
+		if (__builtin_arm_rsr64("CNTVCT_EL0") >= until) {
+			d->ps = mmio_r32(sdhc1_va, SDHCI_PRESENT_STATE);
+			d->r0 = mmio_r32(sdhc1_va, SDHCI_RESPONSE);
+			return ETIMEDOUT;
+		}
+		__asm__ volatile ("yield");
+	}
+}
+
 /* Read a single 512-byte sector from eMMC via SDHCI PIO CMD17 (read-only). */
 static int
-emmc_read_sector_locked(uint32_t lba, uint8_t *buf)
+emmc_read_sector_diag(uint32_t lba, uint8_t *buf, struct sdhci_diag *d)
 {
-	uint32_t tries;
+	uint64_t until;
+	struct sdhci_diag local;
+
+	if (d == NULL) {
+		d = &local;
+	}
+	d->step = 1;
+	d->st = 0;
+	d->ps = 0;
+	d->r0 = 0;
+	d->words = 0;
 
 	if (sdhc1_va == 0) {
 		return ENXIO;
 	}
 	/* Wait for command & data lines to become idle */
-	for (tries = 0; tries < 200000; tries++) {
-		if (!(mmio_r32(sdhc1_va, SDHCI_PRESENT_STATE) & (SDHCI_CMD_INHIBIT | SDHCI_DATA_INHIBIT))) {
-			break;
+	until = cntvct_deadline_ms(100);
+	while (mmio_r32(sdhc1_va, SDHCI_PRESENT_STATE) & (SDHCI_CMD_INHIBIT | SDHCI_DATA_INHIBIT)) {
+		if (__builtin_arm_rsr64("CNTVCT_EL0") >= until) {
+			d->ps = mmio_r32(sdhc1_va, SDHCI_PRESENT_STATE);
+			d->st = mmio_r32(sdhc1_va, SDHCI_INT_STATUS);
+			return ETIMEDOUT;
 		}
 		__asm__ volatile ("yield");
 	}
-	if (tries == 200000) {
-		return ETIMEDOUT;
+
+	/* Ensure PIO mode (clear SDMA/ADMA select bits in HOST_CTRL byte 0) */
+	uint32_t hcw = mmio_r32(sdhc1_va, SDHCI_HOST_CTRL_W);
+	if (hcw & SDHCI_HOST_DMA_MASK) {
+		mmio_w32(sdhc1_va, SDHCI_HOST_CTRL_W, hcw & ~SDHCI_HOST_DMA_MASK);
 	}
 
-	/* Clear any stale interrupt status bits */
+	/* Clear any stale interrupt status bits and enable polled status reporting */
 	mmio_w32(sdhc1_va, SDHCI_INT_STATUS, 0xffffffffu);
-	/* Ensure status bits are enabled (polled, no IRQ needed) */
-	mmio_w32(sdhc1_va, SDHCI_INT_ENABLE, mmio_r32(sdhc1_va, SDHCI_INT_ENABLE) |
-	    SDHCI_INT_RESPONSE | SDHCI_INT_DATA_END | SDHCI_INT_DATA_AVAIL | 0xffff0000u);
+	mmio_w32(sdhc1_va, SDHCI_INT_ENABLE, SDHCI_INT_ENABLE_MASK);
 
 	mmio_w16(sdhc1_va, SDHCI_BLOCK_SIZE, SECTOR_SIZE);
 	mmio_w16(sdhc1_va, SDHCI_BLOCK_COUNT, 1);
@@ -155,26 +273,38 @@ emmc_read_sector_locked(uint32_t lba, uint8_t *buf)
 	    SDHCI_CMD_CRC | SDHCI_CMD_RESP_SHORT);
 
 	/* Wait for CMD17 response */
-	for (tries = 0; tries < 200000; tries++) {
+	d->step = 2;
+	until = cntvct_deadline_ms(100);
+	for (;;) {
 		uint32_t st = mmio_r32(sdhc1_va, SDHCI_INT_STATUS);
+		d->st = st;
 		if (st & SDHCI_INT_ERROR) {
+			d->ps = mmio_r32(sdhc1_va, SDHCI_PRESENT_STATE);
+			d->r0 = mmio_r32(sdhc1_va, SDHCI_RESPONSE);
 			mmio_w32(sdhc1_va, SDHCI_INT_STATUS, st);
 			return EIO;
 		}
 		if (st & SDHCI_INT_RESPONSE) {
+			d->r0 = mmio_r32(sdhc1_va, SDHCI_RESPONSE);
 			mmio_w32(sdhc1_va, SDHCI_INT_STATUS, SDHCI_INT_RESPONSE);
 			break;
 		}
+		if (__builtin_arm_rsr64("CNTVCT_EL0") >= until) {
+			d->ps = mmio_r32(sdhc1_va, SDHCI_PRESENT_STATE);
+			d->r0 = mmio_r32(sdhc1_va, SDHCI_RESPONSE);
+			return ETIMEDOUT;
+		}
 		__asm__ volatile ("yield");
-	}
-	if (tries == 200000) {
-		return ETIMEDOUT;
 	}
 
 	/* Wait for PIO buffer ready */
-	for (tries = 0; tries < 200000; tries++) {
+	d->step = 3;
+	until = cntvct_deadline_ms(200);
+	for (;;) {
 		uint32_t st = mmio_r32(sdhc1_va, SDHCI_INT_STATUS);
+		d->st = st;
 		if (st & SDHCI_INT_ERROR) {
+			d->ps = mmio_r32(sdhc1_va, SDHCI_PRESENT_STATE);
 			mmio_w32(sdhc1_va, SDHCI_INT_STATUS, st);
 			return EIO;
 		}
@@ -182,10 +312,11 @@ emmc_read_sector_locked(uint32_t lba, uint8_t *buf)
 			mmio_w32(sdhc1_va, SDHCI_INT_STATUS, SDHCI_INT_DATA_AVAIL);
 			break;
 		}
+		if (__builtin_arm_rsr64("CNTVCT_EL0") >= until) {
+			d->ps = mmio_r32(sdhc1_va, SDHCI_PRESENT_STATE);
+			return ETIMEDOUT;
+		}
 		__asm__ volatile ("yield");
-	}
-	if (tries == 200000) {
-		return ETIMEDOUT;
 	}
 
 	/* Drain 512 bytes (128 x 32-bit words) from SDHCI data port */
@@ -195,22 +326,37 @@ emmc_read_sector_locked(uint32_t lba, uint8_t *buf)
 		buf[i * 4u + 1u] = (uint8_t)(w >> 8);
 		buf[i * 4u + 2u] = (uint8_t)(w >> 16);
 		buf[i * 4u + 3u] = (uint8_t)(w >> 24);
+		d->words++;
 	}
 
 	/* Wait for transfer complete */
-	for (tries = 0; tries < 200000; tries++) {
+	d->step = 4;
+	until = cntvct_deadline_ms(100);
+	for (;;) {
 		uint32_t st = mmio_r32(sdhc1_va, SDHCI_INT_STATUS);
+		d->st = st;
 		if (st & SDHCI_INT_ERROR) {
+			d->ps = mmio_r32(sdhc1_va, SDHCI_PRESENT_STATE);
 			mmio_w32(sdhc1_va, SDHCI_INT_STATUS, st);
 			return EIO;
 		}
 		if (st & SDHCI_INT_DATA_END) {
+			d->ps = mmio_r32(sdhc1_va, SDHCI_PRESENT_STATE);
 			mmio_w32(sdhc1_va, SDHCI_INT_STATUS, SDHCI_INT_DATA_END);
-			break;
+			return 0;
+		}
+		if (__builtin_arm_rsr64("CNTVCT_EL0") >= until) {
+			d->ps = mmio_r32(sdhc1_va, SDHCI_PRESENT_STATE);
+			return ETIMEDOUT;
 		}
 		__asm__ volatile ("yield");
 	}
-	return (tries < 200000) ? 0 : ETIMEDOUT;
+}
+
+static int
+emmc_read_sector_locked(uint32_t lba, uint8_t *buf)
+{
+	return emmc_read_sector_diag(lba, buf, NULL);
 }
 
 static int
@@ -446,37 +592,81 @@ ft5x06_read_reg(uint8_t reg, uint8_t *out)
 	return 0;
 }
 
+static int
+i2c_probe_addr(uint8_t addr7)
+{
+	i2c_start();
+	int ack = i2c_write_byte((uint8_t)(addr7 << 1));
+	i2c_stop();
+	return ack;
+}
+
 static void
 probe_ft5x06_readonly(void)
 {
 	char line[160];
 	uint32_t old_sda = mmio_r32(tlmm_va, TLMM_CFG(PIN_I2C3_SDA));
 	uint32_t old_scl = mmio_r32(tlmm_va, TLMM_CFG(PIN_I2C3_SCL));
-	uint8_t mode = 0, chip = 0, fw = 0, vid = 0;
+	uint32_t old_rst_cfg = mmio_r32(tlmm_va, TLMM_CFG(PIN_TSP_RST));
+	uint32_t old_rst_io = mmio_r32(tlmm_va, TLMM_IO(PIN_TSP_RST));
+	uint32_t old_int_cfg = mmio_r32(tlmm_va, TLMM_CFG(PIN_TSP_INT));
+	uint8_t mode = 0, pts = 0, chip = 0, fw = 0, vid = 0;
 
 	/* Switch gpio10/11 to GPIO input (func=0, pull-up=3, drv=0) temporarily */
 	mmio_w32(tlmm_va, TLMM_CFG(PIN_I2C3_SDA), 0x3u);
 	mmio_w32(tlmm_va, TLMM_CFG(PIN_I2C3_SCL), 0x3u);
 	i2c_delay();
 
-	snprintf(line, sizeof(line), "ft5x06: pins SDA=%d SCL=%d INT(g65)=%d RST(g64)=%d\n",
-	    pin_get(PIN_I2C3_SDA), pin_get(PIN_I2C3_SCL), pin_get(PIN_TSP_INT), pin_get(PIN_TSP_RST));
+	snprintf(line, sizeof(line), "ft5x06: pre  SDA=%d SCL=%d INT=%d(cfg=0x%x) RST=%d(cfg=0x%x)\n",
+	    pin_get(PIN_I2C3_SDA), pin_get(PIN_I2C3_SCL),
+	    pin_get(PIN_TSP_INT), old_int_cfg, pin_get(PIN_TSP_RST), old_rst_cfg);
 	klog_msg(line);
 
+	/* M6b showed SDA=1 SCL=1 (pull-ups powered) while RST(g64)=0 (held in reset).
+	 * Release active-low reset: drive LOW 15 ms, then HIGH 300 ms. */
+	mmio_w32(tlmm_va, TLMM_IO(PIN_TSP_RST), old_rst_io & ~TLMM_OUT_BIT);
+	mmio_w32(tlmm_va, TLMM_CFG(PIN_TSP_RST), TLMM_OE | 0x3u);
+	spin_ms(15);
+	mmio_w32(tlmm_va, TLMM_IO(PIN_TSP_RST), old_rst_io | TLMM_OUT_BIT);
+	spin_ms(300);
+
+	snprintf(line, sizeof(line), "ft5x06: post SDA=%d SCL=%d INT=%d RST=%d\n",
+	    pin_get(PIN_I2C3_SDA), pin_get(PIN_I2C3_SCL),
+	    pin_get(PIN_TSP_INT), pin_get(PIN_TSP_RST));
+	klog_msg(line);
+
+	bool found = false;
 	if (ft5x06_read_reg(0x00, &mode) == 0 &&
+	    ft5x06_read_reg(0x02, &pts) == 0 &&
 	    ft5x06_read_reg(0xa3, &chip) == 0 &&
 	    ft5x06_read_reg(0xa6, &fw) == 0 &&
 	    ft5x06_read_reg(0xa8, &vid) == 0) {
-		snprintf(line, sizeof(line), "ft5x06: FOUND at 0x38! mode=0x%02x chip=0x%02x fw=0x%02x vendor=0x%02x\n",
-		    mode, chip, fw, vid);
+		found = true;
+		snprintf(line, sizeof(line), "ft5x06: FOUND 0x38! mode=0x%02x pts=%u chip=0x%02x fw=0x%02x vid=0x%02x\n",
+		    mode, (unsigned)(pts & 0x0f), chip, fw, vid);
+		klog_msg(line);
 	} else {
-		snprintf(line, sizeof(line), "ft5x06: no ACK at 0x38 (rail pm8937_l10/l5 likely off in lk2nd)\n");
+		static const uint8_t addrs[] = { 0x38, 0x20, 0x5d, 0x14, 0x40, 0x48, 0x24 };
+		int hits = 0;
+		for (unsigned i = 0; i < sizeof(addrs); i++) {
+			if (i2c_probe_addr(addrs[i])) {
+				snprintf(line, sizeof(line), "ft5x06: ACK at 0x%02x\n", addrs[i]);
+				klog_msg(line);
+				hits++;
+			}
+		}
+		if (hits == 0) {
+			klog_msg("ft5x06: no ACK after RST=1 (pm8937_l10/l5 likely off in lk2nd)\n");
+		}
 	}
-	klog_msg(line);
 
-	/* Restore original TLMM mux */
+	/* Restore I2C3 mux; keep RST=1 if ft5x06 responded, else restore original RST state */
 	mmio_w32(tlmm_va, TLMM_CFG(PIN_I2C3_SDA), old_sda);
 	mmio_w32(tlmm_va, TLMM_CFG(PIN_I2C3_SCL), old_scl);
+	if (!found) {
+		mmio_w32(tlmm_va, TLMM_IO(PIN_TSP_RST), old_rst_io);
+		mmio_w32(tlmm_va, TLMM_CFG(PIN_TSP_RST), old_rst_cfg);
+	}
 }
 
 static uint64_t
@@ -507,10 +697,11 @@ hakios_karatep_sdhci_init(void)
 		return;
 	}
 	sdhc1_va = ml_io_map(SDHC1_HC_BASE, SDHC_HC_SIZE);
+	sdhc1_core_va = ml_io_map(SDHC1_CORE_BASE, SDHC1_CORE_SIZE);
 	sdhc2_va = ml_io_map(SDHC2_HC_BASE, SDHC_HC_SIZE);
 	tlmm_va = ml_io_map(TLMM_BASE, TLMM_SIZE);
 	vm_offset_t gcc_va = ml_io_map(GCC_BASE, GCC_SIZE);
-	if (sdhc1_va == 0 || sdhc2_va == 0 || tlmm_va == 0 || gcc_va == 0) {
+	if (sdhc1_va == 0 || sdhc1_core_va == 0 || sdhc2_va == 0 || tlmm_va == 0 || gcc_va == 0) {
 		klog_msg("sdhci-msm: ml_io_map failed\n");
 		return;
 	}
@@ -567,9 +758,83 @@ hakios_karatep_sdhci_init(void)
 		return;
 	}
 
-	int err = emmc_read_sector_locked(1, sec);
+	/* Dump SDHCI HC + core state as left by lk2nd before any register tweak */
+	uint32_t hcw = mmio_r32(sdhc1_va, SDHCI_HOST_CTRL_W);
+	uint32_t clkw = mmio_r32(sdhc1_va, SDHCI_CLK_CTRL_W);
+	uint32_t ist0 = mmio_r32(sdhc1_va, SDHCI_INT_STATUS);
+	uint32_t ien0 = mmio_r32(sdhc1_va, SDHCI_INT_ENABLE);
+	uint32_t isig0 = mmio_r32(sdhc1_va, SDHCI_INT_SIGNAL);
+	uint32_t hctl2 = mmio_r32(sdhc1_va, SDHCI_HOST_CTRL2_W) >> 16;
+	snprintf(line, sizeof(line), "sdhc1: hc=0x%02x pwr=0x%02x clk=0x%04x tout=0x%02x hc2=0x%04x\n",
+	    hcw & 0xffu, (hcw >> 8) & 0xffu, clkw & 0xffffu, (clkw >> 16) & 0xffu, hctl2);
+	klog_msg(line);
+	snprintf(line, sizeof(line), "sdhc1: ist=0x%08x ien=0x%08x sig=0x%08x\n",
+	    ist0, ien0, isig0);
+	klog_msg(line);
+	snprintf(line, sizeof(line), "sdhc1-core: pwr=0x%08x clk=0x%08x st=0x%08x hcmode=0x%08x\n",
+	    mmio_r32(sdhc1_core_va, SDHC_CORE_POWER),
+	    mmio_r32(sdhc1_core_va, SDHC_CORE_CLOCK),
+	    mmio_r32(sdhc1_core_va, SDHC_CORE_STATUS),
+	    mmio_r32(sdhc1_core_va, SDHC_CORE_HC_MODE));
+	klog_msg(line);
+
+	/* Ensure SDHCI internal clock, SD clock, bus power, and data timeout are enabled
+	 * (byte 3 of CLK_CTRL_W is SW_RESET, always written as 0x00 here). */
+	uint32_t new_hcw = hcw & ~SDHCI_HOST_DMA_MASK;
+	if (((new_hcw >> 8) & SDHCI_PWR_ON) == 0) {
+		new_hcw = (new_hcw & ~0xff00u) | ((SDHCI_PWR_180 | SDHCI_PWR_ON) << 8);
+		klog_msg("sdhc1: enabled BUS_POWER (1.8V)\n");
+	}
+	if (new_hcw != hcw) {
+		mmio_w32(sdhc1_va, SDHCI_HOST_CTRL_W, new_hcw);
+	}
+	uint32_t clk = clkw & 0xffffu;
+	uint32_t tout = (clkw >> 16) & 0xffu;
+	bool clk_changed = false;
+	if ((clk & SDHCI_CLK_INT_EN) == 0) {
+		clk |= SDHCI_CLK_INT_EN;
+		mmio_w32(sdhc1_va, SDHCI_CLK_CTRL_W, (tout << 16) | clk);
+		uint64_t until = cntvct_deadline_ms(50);
+		while ((mmio_r32(sdhc1_va, SDHCI_CLK_CTRL_W) & SDHCI_CLK_INT_STABLE) == 0) {
+			if (__builtin_arm_rsr64("CNTVCT_EL0") >= until) {
+				break;
+			}
+			__asm__ volatile ("yield");
+		}
+		clk = mmio_r32(sdhc1_va, SDHCI_CLK_CTRL_W) & 0xffffu;
+		clk_changed = true;
+	}
+	if ((clk & SDHCI_CLK_SD_EN) == 0 && (clk & SDHCI_CLK_INT_STABLE) != 0) {
+		clk |= SDHCI_CLK_SD_EN;
+		clk_changed = true;
+	}
+	if (tout == 0) {
+		tout = 0x0eu;
+		clk_changed = true;
+	}
+	if (clk_changed) {
+		mmio_w32(sdhc1_va, SDHCI_CLK_CTRL_W, (tout << 16) | clk);
+		snprintf(line, sizeof(line), "sdhc1: updated clk=0x%04x tout=0x%02x\n", clk, tout);
+		klog_msg(line);
+	}
+
+	/* Probe card state with read-only CMD13 (RCA=1, then RCA=2 if needed) */
+	struct sdhci_diag d;
+	int c13 = emmc_send_r1_diag(13, 0x00010000u, &d);
+	snprintf(line, sizeof(line), "sdhc1: CMD13(rca=1) err=%d step=%d st=0x%08x ps=0x%08x r0=0x%08x\n",
+	    c13, d.step, d.st, d.ps, d.r0);
+	klog_msg(line);
+	if (c13 != 0) {
+		int c13_2 = emmc_send_r1_diag(13, 0x00020000u, &d);
+		snprintf(line, sizeof(line), "sdhc1: CMD13(rca=2) err=%d step=%d st=0x%08x ps=0x%08x r0=0x%08x\n",
+		    c13_2, d.step, d.st, d.ps, d.r0);
+		klog_msg(line);
+	}
+
+	int err = emmc_read_sector_diag(1, sec, &d);
 	if (err != 0) {
-		snprintf(line, sizeof(line), "sdhci-msm: eMMC CMD17(lba=1) failed err=%d\n", err);
+		snprintf(line, sizeof(line), "sdhc1: CMD17(1) err=%d step=%d st=0x%08x ps=0x%08x r0=0x%08x w=%u\n",
+		    err, d.step, d.st, d.ps, d.r0, d.words);
 		klog_msg(line);
 	} else if (memcmp(sec, "EFI PART", 8) != 0) {
 		snprintf(line, sizeof(line), "sdhci-msm: eMMC lba=1 sig=%02x%02x%02x%02x (not EFI PART)\n",
