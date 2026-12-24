@@ -148,21 +148,6 @@ cntvct_elapsed_us(uint64_t t0)
 }
 
 static void
-sdhci_swreset_lines(uint32_t mask)
-{
-	uint32_t clkw = mmio_r32(sdhc1_va, SDHCI_CLK_CTRL_W) & 0x00ffffffu;
-	mmio_w32(sdhc1_va, SDHCI_CLK_CTRL_W, clkw | mask);
-	__asm__ volatile ("dsb sy" ::: "memory");
-	uint64_t until = cntvct_deadline_ms(20);
-	while (mmio_r32(sdhc1_va, SDHCI_CLK_CTRL_W) & mask) {
-		if (__builtin_arm_rsr64("CNTVCT_EL0") >= until) {
-			break;
-		}
-		__asm__ volatile ("yield");
-	}
-}
-
-static void
 spin_ms(uint32_t ms)
 {
 	uint64_t until = cntvct_deadline_ms(ms);
@@ -193,6 +178,21 @@ static inline void
 mmio_w16(vm_offset_t base, uint32_t off, uint16_t v)
 {
 	*(volatile uint16_t *)(base + off) = v;
+}
+
+static void
+sdhci_swreset_lines(uint32_t mask)
+{
+	uint32_t clkw = mmio_r32(sdhc1_va, SDHCI_CLK_CTRL_W) & 0x00ffffffu;
+	mmio_w32(sdhc1_va, SDHCI_CLK_CTRL_W, clkw | mask);
+	__asm__ volatile ("dsb sy" ::: "memory");
+	uint64_t until = cntvct_deadline_ms(20);
+	while (mmio_r32(sdhc1_va, SDHCI_CLK_CTRL_W) & mask) {
+		if (__builtin_arm_rsr64("CNTVCT_EL0") >= until) {
+			break;
+		}
+		__asm__ volatile ("yield");
+	}
 }
 
 static void
