@@ -34,6 +34,13 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 #define SDHC_HC_SIZE            0x0500ULL
 #define TLMM_BASE               0x01000000ULL
 #define TLMM_SIZE               0x00100000ULL
+#define GCC_BASE                0x01800000ULL
+#define GCC_SIZE                0x00080000ULL
+#define GCC_SDCC1_APPS_CBCR     0x42018u
+#define GCC_SDCC1_AHB_CBCR      0x4201cu
+#define GCC_SDCC2_AHB_CBCR      0x4301cu
+#define GCC_CBCR_ENABLE         (1u << 0)
+#define GCC_CBCR_CLK_OFF        (1u << 31)
 
 /* SDHCI registers */
 #define SDHCI_BLOCK_SIZE        0x04
@@ -502,23 +509,63 @@ hakios_karatep_sdhci_init(void)
 	sdhc1_va = ml_io_map(SDHC1_HC_BASE, SDHC_HC_SIZE);
 	sdhc2_va = ml_io_map(SDHC2_HC_BASE, SDHC_HC_SIZE);
 	tlmm_va = ml_io_map(TLMM_BASE, TLMM_SIZE);
-	if (sdhc1_va == 0 || sdhc2_va == 0 || tlmm_va == 0) {
+	vm_offset_t gcc_va = ml_io_map(GCC_BASE, GCC_SIZE);
+	if (sdhc1_va == 0 || sdhc2_va == 0 || tlmm_va == 0 || gcc_va == 0) {
 		klog_msg("sdhci-msm: ml_io_map failed\n");
 		return;
 	}
 	lck_mtx_init(&emmc_lock, &emmc_lck_grp, LCK_ATTR_NULL);
 
-	/* Report microSD card-detect status (gpio67 active-low) */
+	/* Check GCC clock branch status BEFORE touching sdhc_1/sdhc_2 (reading an unclocked QCOM
+	 * peripheral causes an immediate NoC/AXI SError -> TZ reset!). */
+	uint32_t c1_ahb = mmio_r32(gcc_va, GCC_SDCC1_AHB_CBCR);
+	uint32_t c1_app = mmio_r32(gcc_va, GCC_SDCC1_APPS_CBCR);
+	uint32_t c2_ahb = mmio_r32(gcc_va, GCC_SDCC2_AHB_CBCR);
+	snprintf(line, sizeof(line), "sdhci-msm: gcc sdcc1_ahb=0x%08x apps=0x%08x sdcc2_ahb=0x%08x\n",
+	    c1_ahb, c1_app, c2_ahb);
+	klog_msg(line);
+
+	/* Report microSD card-detect status (gpio67 active-low, safe: TLMM is always clocked) */
 	uint32_t sd2_cd = pin_get(PIN_SD2_CD);
-	snprintf(line, sizeof(line), "sdhci-msm: sdhc2(SD) ver=0x%04x state=0x%08x cd_gpio67=%u (%s)\n",
-	    mmio_r16(sdhc2_va, SDHCI_HOST_VERSION), mmio_r32(sdhc2_va, SDHCI_PRESENT_STATE),
+	snprintf(line, sizeof(line), "sdhci-msm: sdhc2(SD) cd_gpio67=%u (%s)\n",
 	    sd2_cd, sd2_cd == 0 ? "CARD INSERTED" : "empty");
 	klog_msg(line);
+	if ((c2_ahb & GCC_CBCR_CLK_OFF) == 0) {
+		snprintf(line, sizeof(line), "sdhci-msm: sdhc2(SD) ver=0x%04x state=0x%08x\n",
+		    mmio_r16(sdhc2_va, SDHCI_HOST_VERSION), mmio_r32(sdhc2_va, SDHCI_PRESENT_STATE));
+		klog_msg(line);
+	} else {
+		klog_msg("sdhci-msm: sdhc2(SD) AHB clk OFF (skipped MMIO read safely)\n");
+	}
+
+	/* Ensure sdhc_1 AHB clock is ON before touching eMMC registers */
+	if (c1_ahb & GCC_CBCR_CLK_OFF) {
+		mmio_w32(gcc_va, GCC_SDCC1_AHB_CBCR, c1_ahb | GCC_CBCR_ENABLE);
+		for (uint32_t t = 0; t < 100000; t++) {
+			c1_ahb = mmio_r32(gcc_va, GCC_SDCC1_AHB_CBCR);
+			if ((c1_ahb & GCC_CBCR_CLK_OFF) == 0) {
+				break;
+			}
+			__asm__ volatile ("yield");
+		}
+	}
+	if ((c1_ahb & GCC_CBCR_CLK_OFF) != 0) {
+		klog_msg("sdhci-msm: sdhc1(eMMC) AHB clk stayed OFF (skipping CMD17 safely)\n");
+		probe_ft5x06_readonly();
+		return;
+	}
 
 	/* Report eMMC controller state and test read-only PIO CMD17 on sector 1 (GPT header) */
 	snprintf(line, sizeof(line), "sdhci-msm: sdhc1(eMMC) ver=0x%04x state=0x%08x\n",
 	    mmio_r16(sdhc1_va, SDHCI_HOST_VERSION), mmio_r32(sdhc1_va, SDHCI_PRESENT_STATE));
 	klog_msg(line);
+
+	/* Only run PIO CMD17 if apps clock is also running */
+	if ((c1_app & GCC_CBCR_CLK_OFF) != 0) {
+		klog_msg("sdhci-msm: sdhc1(eMMC) apps clk OFF (skipping CMD17 safely)\n");
+		probe_ft5x06_readonly();
+		return;
+	}
 
 	int err = emmc_read_sector_locked(1, sec);
 	if (err != 0) {
