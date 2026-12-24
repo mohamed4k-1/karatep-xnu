@@ -590,8 +590,17 @@ emmc_ioctl_range(uint64_t sectors, u_long cmd, caddr_t data)
 	case DKIOCGETBLOCKSIZE:
 		*(uint32_t *)data = SECTOR_SIZE;
 		return 0;
+	case DKIOCSETBLOCKSIZE:
+		/* spec_open() sets 512 and back, and returns ENXIO if refused! */
+		return (*(uint32_t *)data == SECTOR_SIZE) ? 0 : EINVAL;
 	case DKIOCGETBLOCKCOUNT:
 		*(uint64_t *)data = sectors;
+		return 0;
+	case DKIOCISWRITABLE:
+		*(uint32_t *)data = 0;
+		return 0;
+	case DKIOCGETMAXBLOCKCOUNTREAD:
+		*(uint64_t *)data = 256;
 		return 0;
 	default:
 		return ENOTTY;
@@ -621,7 +630,8 @@ emmc_strategy_range(struct buf *bp, bool ready, uint64_t base_lba, uint64_t max_
 {
 	uint64_t lba = (uint64_t)buf_blkno(bp);
 	uint32_t count = buf_count(bp);
-	caddr_t addr = NULL;
+	caddr_t addr = (caddr_t)buf_dataptr(bp);
+	bool mapped = false;
 	int err = 0;
 
 	if (!ready || (buf_flags(bp) & B_READ) == 0) {
@@ -634,10 +644,13 @@ emmc_strategy_range(struct buf *bp, bool ready, uint64_t base_lba, uint64_t max_
 		buf_biodone(bp);
 		return;
 	}
-	if (buf_map(bp, &addr) != 0 || addr == NULL) {
-		buf_seterror(bp, EIO);
-		buf_biodone(bp);
-		return;
+	if (addr == NULL) {
+		if (buf_map(bp, &addr) != 0 || addr == NULL) {
+			buf_seterror(bp, EIO);
+			buf_biodone(bp);
+			return;
+		}
+		mapped = true;
 	}
 	lck_mtx_lock(&emmc_lock);
 	for (uint32_t i = 0; i < count / SECTOR_SIZE; i++) {
@@ -647,7 +660,9 @@ emmc_strategy_range(struct buf *bp, bool ready, uint64_t base_lba, uint64_t max_
 		}
 	}
 	lck_mtx_unlock(&emmc_lock);
-	buf_unmap(bp);
+	if (mapped) {
+		buf_unmap(bp);
+	}
 	buf_setresid(bp, err ? count : 0);
 	if (err) {
 		buf_seterror(bp, err);
