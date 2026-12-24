@@ -498,6 +498,8 @@ start_with_stack(long *stack)
 			"mach 5000",
 			"threads 8",
 			"locks 4",
+			"sleep 1",
+			"uptime",
 		};
 		for (size_t i = 0; i < sizeof(demo_cmds) / sizeof(demo_cmds[0]); i++) {
 			char buf[64];

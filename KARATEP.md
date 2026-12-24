@@ -9,7 +9,8 @@ Apple's open-source **`xnu-12377.121.6` (Darwin 26)** booting **natively on real
 | **M1 — Kernel Boot** | ✅ Working | XNU `12377.121.6` boots via `lk2nd-msm8952` `fastboot boot` (RAM-only, zero flash writes), `GICv2`, `GenericARMPE`, `MiniFairPlay` |
 | **M2 — APFS + PID 1** | ✅ Working | Real APFS root (`/dev/md0`), `devfs`, `/sbin/launchd` (PID 1), `ls /`, `cat /etc/motd`, `df`, `ps`, `id`, `memory 16` (`114–131 ms`) |
 | **M3 — 8× A53 SMP** | ✅ Working | `PSCI=0x10000`, all 8 Cortex-A53 cores **`RUNNING (RRRRRRRR)`** (`0x100..0x103`, `0x000..0x003`), `mach 5000` (`14,408 ns/msg`, ~69.4k msgs/s) |
-| **M4 — Clean Console + RGB24 + Docs** | 🚧 Active | `exc_trace` gate removes demand-paging spam, GICv2 self-SGI `TargetListFilter=10b`, `r8g8b8` 32→24-bit blit in `MiniIOMobileFramebuffer`, `edt,edt-ft5306` touch map & iOS 13 prep |
+| **M4 — Clean Console + 8-Core Benchmarks** | ✅ Working | Zero demand-paging spam, **`threads 8`: `1342 ms → 336 ms` (4.0× speedup!)**, **`locks 4`: `800,000/800,000` (15,431 kernel waits, `108 ms`)**, **`mach 5000`: `14,480 ns/msg`**, **`memory 16`: `101 ms`** |
+| **M5 — Virtual Timer Fix (`PPI 4 = INTID 20`)** | 🚧 Active | MSM8937 routes `arm,armv8-timer` virtual timer on **`GIC_PPI 4` (`INTID 20`)**, not SBSA `INTID 27` — fixes `sleep 1`, `nanosleep`, and full preemptive scheduling! |
 
 ## Key Hardware Map (`msm8937-lenovo-karatep.dts`)
 

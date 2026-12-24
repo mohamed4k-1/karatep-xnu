@@ -86,6 +86,7 @@
 static vm_offset_t gicd_base, gicr_base;
 static vm_offset_t gicc_base;           /* GICv2 CPU interface MMIO base (0 when GICv3) */
 static bool        gic_is_v2;           /* true when /arm-io/gic is GICv2 (e.g. MSM8937 qcom,msm-qgic2) */
+static uint32_t    gic_vtimer_intid = GIC_INTID_VTIMER; /* 27 on GICv3/SBSA; 20 (PPI 4) on MSM8937 */
 static uint8_t     gic_v2_target[MAX_CPUS]; /* GICD_ITARGETSR mask for each CPU */
 #define GICD_SIZE_LEAST_V2      0x1000
 #define GICC_SIZE_LEAST         0x1000
@@ -404,7 +405,7 @@ gic_irq_handler(__unused void *target, __unused void *refCon, __unused void *nub
 		}
 		gic_active_iar[cpu] = iar | GIC_IAR_TAKEN;
 
-		if (intid == GIC_INTID_VTIMER) {
+		if (intid == gic_vtimer_intid) {
 			/* same sequence as the FIQ path in sleh_fiq() */
 			getCpuDatap()->cpu_decrementer = -1; /* Large */
 			rtclock_intr(TRUE);
@@ -538,7 +539,7 @@ void
 gic_v3_irq_sleep_enter(void)
 {
 	if (gic_is_v2) {
-		*(volatile uint8_t *)(gicd_base + GICD_IPRIORITYR(GIC_INTID_VTIMER)) = GIC_PRIORITY_SLEEP_TIMER;
+		*(volatile uint8_t *)(gicd_base + GICD_IPRIORITYR(gic_vtimer_intid)) = GIC_PRIORITY_SLEEP_TIMER;
 		__builtin_arm_dsb(DSB_SY);
 		gic_write32(gicc_base + GICC_PMR, GIC_PRIORITY_SLEEP_MASK);
 		__builtin_arm_isb(ISB_SY);
@@ -558,7 +559,7 @@ void
 gic_v3_irq_sleep_exit(void)
 {
 	if (gic_is_v2) {
-		*(volatile uint8_t *)(gicd_base + GICD_IPRIORITYR(GIC_INTID_VTIMER)) = GIC_PRIORITY_DEFAULT;
+		*(volatile uint8_t *)(gicd_base + GICD_IPRIORITYR(gic_vtimer_intid)) = GIC_PRIORITY_DEFAULT;
 		__builtin_arm_dsb(DSB_SY);
 		gic_write32(gicc_base + GICC_PMR, 0xff);
 		__builtin_arm_isb(ISB_SY);
@@ -607,7 +608,7 @@ gic_v3_irq_cpu_init(void)
 {
 	int cpu = cpu_number();
 	vm_offset_t gicr;
-	uint32_t mine = 1u << GIC_INTID_VTIMER;
+	uint32_t mine = 1u << gic_vtimer_intid;
 
 	/*
 	 * (the device tree's node is read once, by the boot processor; the rest is done every time a
@@ -636,6 +637,16 @@ gic_v3_irq_cpu_init(void)
 			    strncmp(cs, "arm,cortex-a15-gic", 18) == 0 ||
 			    strncmp(cs, "qcom,msm-qgic2", 14) == 0) {
 				gic_is_v2 = true;
+				if (strncmp(cs, "qcom,msm-qgic2", 14) == 0) {
+					gic_vtimer_intid = 20;  /* MSM8937 DT: GIC_PPI 4 = INTID 20 */
+				}
+			}
+		}
+		if (SecureDTGetProperty(entry, "vtimer-intid", &prop, &prop_size) == kSuccess &&
+		    prop_size >= sizeof(uint32_t)) {
+			uint32_t vt = *(uint32_t const *)prop;
+			if (vt >= 16 && vt < 32) {
+				gic_vtimer_intid = vt;
 			}
 		}
 
@@ -715,9 +726,13 @@ gic_v3_irq_cpu_init(void)
 			mine |= sgis;
 		}
 		/* Clear stale pending/active state on the virtual timer PPI, set priority and enable. */
-		gic_write32(gicd_base + GICD_ICACTIVER(0), 1u << GIC_INTID_VTIMER);
-		gic_write32(gicd_base + GICD_ICPENDR(0), 1u << GIC_INTID_VTIMER);
-		*(volatile uint8_t *)(gicd_base + GICD_IPRIORITYR(GIC_INTID_VTIMER)) = GIC_PRIORITY_DEFAULT;
+		mine = 1u << gic_vtimer_intid;
+		if (sgis != 0) {
+			mine |= sgis;
+		}
+		gic_write32(gicd_base + GICD_ICACTIVER(0), 1u << gic_vtimer_intid);
+		gic_write32(gicd_base + GICD_ICPENDR(0), 1u << gic_vtimer_intid);
+		*(volatile uint8_t *)(gicd_base + GICD_IPRIORITYR(gic_vtimer_intid)) = GIC_PRIORITY_DEFAULT;
 		gic_write32(gicd_base + GICD_ISENABLER(0), mine);
 
 		/* Enable distributor (non-secure view: bit 0 enables Group 1 IRQs). */
@@ -732,7 +747,7 @@ gic_v3_irq_cpu_init(void)
 
 		ml_install_interrupt_handler(NULL, 0, NULL, gic_irq_handler, NULL);
 		kprintf("gic: v2, distributor %p, cpu_if %p, cpu %d target 0x%x, virtual timer on PPI %d\n",
-		    (void *)gicd_base, (void *)gicc_base, cpu, gic_v2_target[cpu], GIC_INTID_VTIMER);
+		    (void *)gicd_base, (void *)gicc_base, cpu, gic_v2_target[cpu], gic_vtimer_intid);
 		return;
 	}
 
