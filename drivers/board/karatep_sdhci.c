@@ -38,6 +38,8 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 #define TLMM_SIZE               0x00100000ULL
 #define GCC_BASE                0x01800000ULL
 #define GCC_SIZE                0x00080000ULL
+#define GCC_SDCC1_APPS_CMD_RCGR 0x42004u
+#define GCC_SDCC1_APPS_CFG_RCGR 0x42008u
 #define GCC_SDCC1_APPS_CBCR     0x42018u
 #define GCC_SDCC1_AHB_CBCR      0x4201cu
 #define GCC_SDCC2_AHB_CBCR      0x4301cu
@@ -49,6 +51,11 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 #define SDHC_CORE_CLOCK         0x04
 #define SDHC_CORE_STATUS        0x34
 #define SDHC_CORE_HC_MODE       0x78
+#define SDHC_CORE_PWRCTL_STATUS 0xdc
+#define SDHC_CORE_PWRCTL_MASK   0xe0
+#define SDHC_CORE_PWRCTL_CLEAR  0xe4
+#define SDHC_CORE_PWRCTL_CTL    0xe8
+#define HC_MODE_EN              (1u << 0)
 
 /* SDHCI registers */
 #define SDHCI_BLOCK_SIZE        0x04
@@ -833,25 +840,49 @@ hakios_karatep_sdhci_init(void)
 		return;
 	}
 
-	/* Dump SDHCI HC + core state as left by lk2nd before any register tweak */
+	/* Dump SDHCI HC + core + GCC RCG + PWRCTL state as left by lk2nd */
 	uint32_t hcw = mmio_r32(sdhc1_va, SDHCI_HOST_CTRL_W);
 	uint32_t clkw = mmio_r32(sdhc1_va, SDHCI_CLK_CTRL_W);
 	uint32_t ist0 = mmio_r32(sdhc1_va, SDHCI_INT_STATUS);
 	uint32_t ien0 = mmio_r32(sdhc1_va, SDHCI_INT_ENABLE);
 	uint32_t isig0 = mmio_r32(sdhc1_va, SDHCI_INT_SIGNAL);
 	uint32_t hctl2 = mmio_r32(sdhc1_va, SDHCI_HOST_CTRL2_W) >> 16;
+	uint32_t pwr_st = mmio_r32(sdhc1_core_va, SDHC_CORE_PWRCTL_STATUS);
+	uint32_t pwr_msk = mmio_r32(sdhc1_core_va, SDHC_CORE_PWRCTL_MASK);
+	uint32_t pwr_ctl = mmio_r32(sdhc1_core_va, SDHC_CORE_PWRCTL_CTL);
+	uint32_t hc_mode = mmio_r32(sdhc1_core_va, SDHC_CORE_HC_MODE);
 	snprintf(line, sizeof(line), "sdhc1: hc=0x%02x pwr=0x%02x clk=0x%04x tout=0x%02x hc2=0x%04x\n",
 	    hcw & 0xffu, (hcw >> 8) & 0xffu, clkw & 0xffffu, (clkw >> 16) & 0xffu, hctl2);
 	klog_msg(line);
-	snprintf(line, sizeof(line), "sdhc1: ist=0x%08x ien=0x%08x sig=0x%08x\n",
-	    ist0, ien0, isig0);
+	snprintf(line, sizeof(line), "sdhc1: ist=0x%08x ien=0x%08x sig=0x%08x rcg=0x%x/0x%x\n",
+	    ist0, ien0, isig0,
+	    mmio_r32(gcc_va, GCC_SDCC1_APPS_CMD_RCGR),
+	    mmio_r32(gcc_va, GCC_SDCC1_APPS_CFG_RCGR));
 	klog_msg(line);
-	snprintf(line, sizeof(line), "sdhc1-core: pwr=0x%08x clk=0x%08x st=0x%08x hcmode=0x%08x\n",
+	snprintf(line, sizeof(line), "sdhc1-core: pwr=0x%02x clk=0x%02x st=0x%02x hcm=0x%x pctl=0x%x/0x%x/0x%x\n",
 	    mmio_r32(sdhc1_core_va, SDHC_CORE_POWER),
 	    mmio_r32(sdhc1_core_va, SDHC_CORE_CLOCK),
 	    mmio_r32(sdhc1_core_va, SDHC_CORE_STATUS),
-	    mmio_r32(sdhc1_core_va, SDHC_CORE_HC_MODE));
+	    hc_mode, pwr_st, pwr_msk, pwr_ctl);
 	klog_msg(line);
+	/* Ack any pending PWRCTL bus/IO transition IRQ (standard sdhci-msm handshake) */
+	if ((pwr_st & 0x0fu) != 0) {
+		uint32_t ack = ((pwr_st & 0x03u) ? 0x1u : 0u) | ((pwr_st & 0x0cu) ? 0x4u : 0u);
+		mmio_w32(sdhc1_core_va, SDHC_CORE_PWRCTL_CLEAR, pwr_st & 0x0fu);
+		mmio_w32(sdhc1_core_va, SDHC_CORE_PWRCTL_CTL, ack);
+		__asm__ volatile ("dsb sy" ::: "memory");
+		snprintf(line, sizeof(line), "sdhc1: acked PWRCTL st=0x%x ack=0x%x -> 0x%x\n",
+		    pwr_st, ack, mmio_r32(sdhc1_core_va, SDHC_CORE_PWRCTL_STATUS));
+		klog_msg(line);
+	}
+	/* Ensure Qualcomm SDCC1 is in SDHCI HC mode (HC_MODE_EN = 1) */
+	if ((hc_mode & HC_MODE_EN) == 0) {
+		mmio_w32(sdhc1_core_va, SDHC_CORE_HC_MODE, hc_mode | HC_MODE_EN);
+		__asm__ volatile ("dsb sy" ::: "memory");
+		snprintf(line, sizeof(line), "sdhc1: enabled HC_MODE_EN -> 0x%x\n",
+		    mmio_r32(sdhc1_core_va, SDHC_CORE_HC_MODE));
+		klog_msg(line);
+	}
 
 	/* Ensure SDHCI internal clock, SD clock, bus power, and data timeout are enabled
 	 * (byte 3 of CLK_CTRL_W is SW_RESET, always written as 0x00 here). */
@@ -902,6 +933,10 @@ hakios_karatep_sdhci_init(void)
 	if (mmio_r32(sdhc1_va, SDHCI_PRESENT_STATE) & (SDHCI_CMD_INHIBIT | SDHCI_DATA_INHIBIT)) {
 		sdhci_swreset_lines(SDHCI_SWRST_CMD | SDHCI_SWRST_DATA);
 	}
+	/* Also test reading SDHCI_INT_STATUS via CORE_PWRCTL_STATUS/FF_CLK if needed */
+	snprintf(line, sizeof(line), "sdhc1: caps=0x%08x/0x%08x\n",
+	    mmio_r32(sdhc1_va, 0x40), mmio_r32(sdhc1_va, 0x44));
+	klog_msg(line);
 
 	/* Probe card state with read-only CMD13 (RCA=1) */
 	struct sdhci_diag d;
