@@ -1594,14 +1594,15 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
  void
  sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused bool did_initiate_panic_lockdown)
  {
-@@ -804,6 +807,23 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
+@@ -804,6 +807,24 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
  #endif
  	bool is_user = PSR64_IS_USER(get_saved_state_cpsr(state));
  
-+	if (is_user && class != ESR_EC_SVC_64 && (esr & 0x3f) != 0x07) {
-+		/* hakios: the first non-demand-paging user-mode faults, on one line each, before they become signals */
-+		static uint32_t hk_user_faults;
-+		if (hk_user_faults++ < 16) {
++	if (is_user && class != ESR_EC_SVC_64) {
++		/* hakios: log user-mode faults only when exc_trace=1 (avoids demand-paging spam) */
++		static uint32_t hk_user_faults, hk_exc_trace_init, hk_exc_trace;
++		if (!hk_exc_trace_init) { hk_exc_trace_init = 1; (void)PE_parse_boot_argn("exc_trace", &hk_exc_trace, sizeof(hk_exc_trace)); }
++		if (hk_exc_trace && hk_user_faults++ < 16) {
 +			char line[200];
 +			uint64_t ia = 0, ga = 0;
 +#if HAS_STD_PAC        /* hakios: no key registers on an ARMv8.2 core */

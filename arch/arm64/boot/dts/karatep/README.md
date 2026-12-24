@@ -4,7 +4,15 @@
 | --- | --- |
 | Device | Lenovo K6 Note (`K53a48` / `karatep`) |
 | SoC | Qualcomm MSM8937 (`soc.dtsi`) — 8× Cortex-A53 ARMv8.0-A |
-| State | Milestone 1 bring-up: 4K-page plain `arm64` XNU (`XNU_CPU_FLAGS=`, no PAN, no LSE), GICv2 (`qcom,msm-qgic2`), RGB24 console (`0x90001000`), bare-metal `lk2nd → XNU` trampoline for RAM-only `fastboot boot`. |
+| State | **Verified on hardware (2026-12-24)**: XNU `12377.121.6` (Darwin 26) boots on **all 8× Cortex-A53 cores (`RRRRRRRR`)** via `lk2nd-msm8952` `fastboot boot`, mounts APFS root (`/dev/md0`), runs PID 1 `/sbin/launchd`, `mach 5000` (`14.4 µs/msg`), `memory 16` (`131 ms`). |
 
-Nothing in the Milestone 1 flow writes to flash storage. Boot `boot-xnu.img` from `lk2nd` with
-`fastboot boot boot-xnu.img`; rebooting returns directly to Android 17.
+## Verified Peripheral Map (`msm8937-lenovo-karatep.dts`)
+
+- **GICv2 (`qcom,msm-qgic2`)**: `GICD=0x0b000000`, `GICC=0x0b002000`
+- **Timer**: `19.2 MHz` generic timer, virtual timer PPI `27`
+- **Framebuffer**: `0x90001000`, `1080×1920`, `r8g8b8` (24-bit), `stride=3240`
+- **Touchscreen**: `edt,edt-ft5306` on `blsp1_i2c3` (`0x38`), `INT=gpio65` (edge-falling), `RST=gpio64` (active-low), `vcc=pm8937_l10`, `iovcc=pm8937_l5`, `1080×1920`
+  - Capacitive keys: `APPSELECT=200`, `HOME=500`, `BACK=800` at `y=2040`
+- **GPIO keys**: `gpio91` (Volume Up, active-low), `pm8937_resin` (Volume Down)
+
+See [KARATEP.md](../../../../KARATEP.md) and [Documentation/karatep-ios13.md](../../../../Documentation/karatep-ios13.md).

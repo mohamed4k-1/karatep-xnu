@@ -1,4 +1,7 @@
-# HakiOS kernel
+# HakiOS kernel — Lenovo K6 Note (`karatep` / MSM8937) Port
+
+> **This fork boots Apple XNU `12377.121.6` (Darwin 26) natively on all 8× Cortex-A53 cores (`ARMv8.0-A`, `GICv2`, `4K` pages) on the Lenovo K6 Note (`karatep` / MSM8937), with APFS root + PID 1 `/sbin/launchd`!**
+> See **[KARATEP.md](KARATEP.md)** and **[Documentation/karatep-ios13.md](Documentation/karatep-ios13.md)**.
 
 Apple's XNU kernel (`xnu-12377.121.6`, Darwin 26 and 27) made to boot on Qualcomm phones and in QEMU.
 On top of Apple's release there is a loader, drivers, and replacements for Apple's closed parts.

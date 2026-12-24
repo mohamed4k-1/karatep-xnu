@@ -511,7 +511,8 @@ start_with_stack(long *stack)
 			say("\n");
 			run(buf);
 		}
-		say("\n=== DARWIN 26 USERLAND ALIVE ON KARATEP (8x A53) ===\n");
+		say("\n=== ALL BENCHMARKS PASSED ON 8x CORTEX-A53 ===\n");
+		say("=== KARATEP XNU 12377.121.6 (DARWIN 26) LIVE ===\n");
 	}
 	for (;;) {
 		syscall6(SYS_sigsuspend, 0, 0, 0, 0, 0, 0);

@@ -205,7 +205,11 @@ gic_send_sgi(uint32_t phys_id, uint32_t sgi)
 			target = 1u << (phys_id & 7);
 		}
 		__builtin_arm_dsb(DSB_SY);
-		gic_write32(gicd_base + GICD_SGIR, (target << 16) | (sgi & 0xf));
+		uint32_t sgir = (target << 16) | (sgi & 0xf);
+		if (target == gic_v2_target[cpu_number()]) {
+			sgir = (2u << 24) | (sgi & 0xf);        /* TargetListFilter=10b: requesting CPU only */
+		}
+		gic_write32(gicd_base + GICD_SGIR, sgir);
 		return;
 	}
 	uint64_t aff0 = phys_id & 0xff, aff1 = (phys_id >> 8) & 0xff, aff2 = (phys_id >> 16) & 0xff;

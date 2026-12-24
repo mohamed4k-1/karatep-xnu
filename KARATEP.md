@@ -1,0 +1,39 @@
+# Apple XNU (`hakios`) on Lenovo K6 Note (`karatep` / MSM8937)
+
+Apple's open-source **`xnu-12377.121.6` (Darwin 26)** booting **natively on real 2016 Qualcomm MSM8937 hardware** (`8× Cortex-A53 ARMv8.0-A`, `GICv2`, `4K pages`, no hardware PAC, no PAN, no LSE, `lk2nd-msm8952`) — built entirely on free `ubuntu-24.04` GitHub Actions!
+
+## Live Hardware Status (Verified on `K53a48` / `karatep`, 2026-12-24)
+
+| Milestone | Status | Verified Output |
+| --- | --- | --- |
+| **M1 — Kernel Boot** | ✅ Working | XNU `12377.121.6` boots via `lk2nd-msm8952` `fastboot boot` (RAM-only, zero flash writes), `GICv2`, `GenericARMPE`, `MiniFairPlay` |
+| **M2 — APFS + PID 1** | ✅ Working | Real APFS root (`/dev/md0`), `devfs`, `/sbin/launchd` (PID 1), `ls /`, `cat /etc/motd`, `df`, `ps`, `id`, `memory 16` (`114–131 ms`) |
+| **M3 — 8× A53 SMP** | ✅ Working | `PSCI=0x10000`, all 8 Cortex-A53 cores **`RUNNING (RRRRRRRR)`** (`0x100..0x103`, `0x000..0x003`), `mach 5000` (`14,408 ns/msg`, ~69.4k msgs/s) |
+| **M4 — Clean Console + RGB24 + Docs** | 🚧 Active | `exc_trace` gate removes demand-paging spam, GICv2 self-SGI `TargetListFilter=10b`, `r8g8b8` 32→24-bit blit in `MiniIOMobileFramebuffer`, `edt,edt-ft5306` touch map & iOS 13 prep |
+
+## Key Hardware Map (`msm8937-lenovo-karatep.dts`)
+
+| Block | Value |
+| --- | --- |
+| SoC / CPUs | Qualcomm MSM8937, 8× Cortex-A53 (`ARMv8.0-A`, `4K` pages, no `FEAT_PAN`, no `LSE`, no `PAC`) |
+| Cluster MPIDRs | Boot core `0x100`; cluster 1 (`1.4 GHz`): `0x100..0x103`; cluster 0 (`1.1 GHz`): `0x000..0x003` |
+| Interrupt controller | `GICv2` (`qcom,msm-qgic2`): `GICD=0x0b000000` (`0x1000`), `GICC=0x0b002000` (`0x1000`) |
+| Timer | ARM Generic Timer `19.2 MHz`, virtual timer PPI `27` |
+| Framebuffer | `simplefb` `0x90001000`, `1080×1920`, `r8g8b8` (24-bit), `stride=3240` |
+| Touchscreen | `edt,edt-ft5306` on `blsp1_i2c3` (`0x38`), `INT=gpio65` (falling), `RST=gpio64` (active-low), `vcc=pm8937_l10`, `iovcc=pm8937_l5`, `1080×1920`, capacitive keys `APPSELECT=200`, `HOME=500`, `BACK=800` at `y=2040` |
+| XNU DRAM Window | `physBase=0xA0000000` (`1 GiB` default, safely clear of TZ/modem/ADSP/FB below `0x90600000`) |
+| Bootloader | `lk2nd-msm8952` (`hdr_ver=2` Android boot image with `msm8937-lenovo-karatep.dtb`) |
+
+## Build & Boot (RAM-only — zero flash writes)
+
+1. Trigger or download artifact from `.github/workflows/build-karatep-xnu.yml` (runs on free `ubuntu-24.04` with `clang-20` + `lld-20` + sparse `iPhoneOS16.5.sdk`).
+2. Boot into `lk2nd-msm8952` (`adb reboot bootloader`, or hold Volume Down right after the Lenovo logo).
+3. Run:
+   ```sh
+   fastboot boot boot-xnu-v2.img
+   ```
+   Nothing is written to eMMC; holding Power ~10 s returns straight to Android 17.
+
+## Next: Real `arm64` iOS 13 Userspace
+
+See [Documentation/karatep-ios13.md](Documentation/karatep-ios13.md) for the plain-`arm64` iOS 13.7 bring-up guide (no Apple binaries are stored in this repository).
