@@ -24,20 +24,26 @@ jobs:
           sudo apt-get install -y -q \
             build-essential git curl clang lld python3 perl xz-utils \
             flex bison m4 autoconf automake gawk \
+            uuid-dev zlib1g-dev libssl-dev \
             clang-20 lld-20 llvm-20
 
       - name: Cache iPhoneOS16.5.sdk
         id: cache-sdk
         uses: actions/cache@v4
         with:
-          path: sdks/iPhoneOS16.5.sdk
-          key: theos-iphoneos-16.5-sdk-v1
+          path: |
+            sdks/iPhoneOS16.5.sdk
+            xnu-12377-hakios-deps/stage1
+            xnu-12377-hakios-deps/MacOSX26.5.sdk
+          key: hakios-deps-v1
 
       - name: Fetch iPhoneOS16.5.sdk (sparse)
-        if: steps.cache-sdk.outputs.cache-hit != 'true'
         run: |
-          git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks sdks
-          git -C sdks sparse-checkout set iPhoneOS16.5.sdk
+          if [ ! -d sdks/iPhoneOS16.5.sdk/usr/include ]; then
+            rm -rf sdks
+            git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks sdks
+            git -C sdks sparse-checkout set iPhoneOS16.5.sdk
+          fi
 
       - name: Verify XNU patches assemble cleanly
         working-directory: hakios
