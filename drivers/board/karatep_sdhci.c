@@ -127,6 +127,9 @@ static lck_mtx_t emmc_lock;
 static bool emmc_ready;
 static uint64_t emmc_sectors;
 static int emmc_bmajor = -1, emmc_cmajor = -1;
+static bool userdata_ready;
+static uint64_t userdata_first_lba, userdata_sectors;
+static int userdata_bmajor = -1, userdata_cmajor = -1;
 
 struct sdhci_diag {
 	int step;       /* 1=inhibit, 2=resp, 3=data_avail, 4=data_end */
@@ -581,34 +584,52 @@ emmc_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unuse
 }
 
 static int
-emmc_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, __unused struct proc *p)
+emmc_ioctl_range(uint64_t sectors, u_long cmd, caddr_t data)
 {
 	switch (cmd) {
 	case DKIOCGETBLOCKSIZE:
 		*(uint32_t *)data = SECTOR_SIZE;
 		return 0;
 	case DKIOCGETBLOCKCOUNT:
-		*(uint64_t *)data = emmc_sectors;
+		*(uint64_t *)data = sectors;
 		return 0;
 	default:
 		return ENOTTY;
 	}
 }
 
+static int
+emmc_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, __unused struct proc *p)
+{
+	return emmc_ioctl_range(emmc_sectors, cmd, data);
+}
+
+static int
+userdata_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
+{
+	return userdata_ready ? 0 : ENXIO;
+}
+
+static int
+userdata_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, __unused struct proc *p)
+{
+	return emmc_ioctl_range(userdata_sectors, cmd, data);
+}
+
 static void
-emmc_strategy(struct buf *bp)
+emmc_strategy_range(struct buf *bp, bool ready, uint64_t base_lba, uint64_t max_sectors)
 {
 	uint64_t lba = (uint64_t)buf_blkno(bp);
 	uint32_t count = buf_count(bp);
 	caddr_t addr = NULL;
 	int err = 0;
 
-	if (!emmc_ready || (buf_flags(bp) & B_READ) == 0) {
+	if (!ready || (buf_flags(bp) & B_READ) == 0) {
 		buf_seterror(bp, EROFS);
 		buf_biodone(bp);
 		return;
 	}
-	if ((count % SECTOR_SIZE) != 0 || lba + (count / SECTOR_SIZE) > emmc_sectors) {
+	if ((count % SECTOR_SIZE) != 0 || lba + (count / SECTOR_SIZE) > max_sectors) {
 		buf_seterror(bp, EINVAL);
 		buf_biodone(bp);
 		return;
@@ -620,7 +641,7 @@ emmc_strategy(struct buf *bp)
 	}
 	lck_mtx_lock(&emmc_lock);
 	for (uint32_t i = 0; i < count / SECTOR_SIZE; i++) {
-		err = emmc_read_sector_locked((uint32_t)(lba + i), (uint8_t *)addr + i * SECTOR_SIZE);
+		err = emmc_read_sector_locked((uint32_t)(base_lba + lba + i), (uint8_t *)addr + i * SECTOR_SIZE);
 		if (err != 0) {
 			break;
 		}
@@ -634,6 +655,18 @@ emmc_strategy(struct buf *bp)
 	buf_biodone(bp);
 }
 
+static void
+emmc_strategy(struct buf *bp)
+{
+	emmc_strategy_range(bp, emmc_ready, 0ULL, emmc_sectors);
+}
+
+static void
+userdata_strategy(struct buf *bp)
+{
+	emmc_strategy_range(bp, userdata_ready, userdata_first_lba, userdata_sectors);
+}
+
 static int
 emmc_bsize(__unused dev_t dev)
 {
@@ -641,9 +674,15 @@ emmc_bsize(__unused dev_t dev)
 }
 
 static int
-emmc_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+emmc_read(dev_t dev, struct uio *uio, __unused int ioflag)
 {
 	return physio(emmc_strategy, NULL, dev, B_READ, minphys, uio, SECTOR_SIZE);
+}
+
+static int
+userdata_read(dev_t dev, struct uio *uio, __unused int ioflag)
+{
+	return physio(userdata_strategy, NULL, dev, B_READ, minphys, uio, SECTOR_SIZE);
 }
 
 static const struct bdevsw emmc_bdevsw = {
@@ -662,6 +701,33 @@ static const struct cdevsw emmc_cdevsw = {
 	.d_read = emmc_read,
 	.d_write = eno_rdwrt,
 	.d_ioctl = emmc_ioctl,
+	.d_stop = eno_stop,
+	.d_reset = eno_reset,
+	.d_ttys = NULL,
+	.d_select = eno_select,
+	.d_mmap = eno_mmap,
+	.d_strategy = eno_strat,
+	.d_reserved_1 = eno_getc,
+	.d_reserved_2 = eno_putc,
+	.d_type = D_DISK,
+};
+
+static const struct bdevsw userdata_bdevsw = {
+	.d_open = userdata_open,
+	.d_close = emmc_close,
+	.d_strategy = userdata_strategy,
+	.d_ioctl = userdata_ioctl,
+	.d_dump = eno_dump,
+	.d_psize = emmc_bsize,
+	.d_type = D_DISK,
+};
+
+static const struct cdevsw userdata_cdevsw = {
+	.d_open = userdata_open,
+	.d_close = emmc_close,
+	.d_read = userdata_read,
+	.d_write = eno_rdwrt,
+	.d_ioctl = userdata_ioctl,
 	.d_stop = eno_stop,
 	.d_reset = eno_reset,
 	.d_ttys = NULL,
@@ -1138,6 +1204,10 @@ hakios_karatep_sdhci_init(void)
 				}
 				pname[36] = 0;
 				uint64_t mb = ((last - first + 1ULL) * SECTOR_SIZE) >> 20;
+				if (strcmp(pname, "userdata") == 0) {
+					userdata_first_lba = first;
+					userdata_sectors = last - first + 1ULL;
+				}
 				if (mb >= 64) {
 					snprintf(line, sizeof(line), "  GPT %-14s %llu..%llu (%llu MB)\n",
 					    pname, (unsigned long long)first, (unsigned long long)last, (unsigned long long)mb);
@@ -1156,6 +1226,23 @@ hakios_karatep_sdhci_init(void)
 		    devfs_make_node(makedev(emmc_cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0400, "remmc0") != NULL) {
 			emmc_ready = true;
 			klog_msg("sdhci-msm: /dev/emmc0 + /dev/remmc0 ready (READ-ONLY)\n");
+		}
+		if (userdata_sectors > 0) {
+			userdata_bmajor = bdevsw_add(-1, &userdata_bdevsw);
+			if (userdata_bmajor >= 0) {
+				userdata_cmajor = cdevsw_add_with_bdev(-1, &userdata_cdevsw, userdata_bmajor);
+			}
+			if (userdata_bmajor >= 0 && userdata_cmajor >= 0 &&
+			    devfs_make_node(makedev(userdata_bmajor, 0), DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0444, "userdata") != NULL &&
+			    devfs_make_node(makedev(userdata_cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0444, "ruserdata") != NULL) {
+				userdata_ready = true;
+				if (emmc_read_sector_locked((uint32_t)userdata_first_lba, sec) == 0 &&
+				    memcmp(sec + 32, "NXSB", 4) == 0) {
+					klog_msg("sdhci-msm: /dev/userdata + /dev/ruserdata ready (APFS NXSB!)\n");
+				} else {
+					klog_msg("sdhci-msm: /dev/userdata + /dev/ruserdata ready (READ-ONLY)\n");
+				}
+			}
 		}
 	}
 
