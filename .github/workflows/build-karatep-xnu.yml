@@ -109,7 +109,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: karatep-xnu-m2
+          name: karatep-xnu-m3
           path: |
             ${{ runner.temp }}/boot-xnu-v2.img
             ${{ runner.temp }}/root.apfs

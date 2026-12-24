@@ -9,6 +9,7 @@ typedef unsigned char uint8_t;
 typedef unsigned short uint16_t;
 typedef unsigned int uint32_t;
 typedef unsigned long uint64_t;
+typedef long int64_t;
 typedef unsigned long size_t;
 
 extern void shim_early_exception(void);
@@ -31,10 +32,10 @@ extern void shim_jump_xnu(uint64_t entry_pa, uint64_t boot_args_pa) __attribute_
 
 /* Clean DRAM window above TZ/modem/ADSP/FB (all no-map below 0x90600000) */
 #define XNU_PHYS_BASE   0xA0000000ULL
-#define XNU_WIN_SIZE    0x40000000ULL   /* 1 GiB (safe on 2 GiB & 3 GiB karatep variants) */
+#define XNU_WIN_DEFAULT 0x40000000ULL   /* 1 GiB fallback */
+#define XNU_WIN_MAX     0x80000000ULL   /* 2 GiB cap (stays cleanly inside 32-bit PA space) */
 #define PANIC_RESERVE   0x00100000ULL
 #define PANIC_LOG_SIZE  0x00080000u
-#define PANIC_LOG_BASE  (XNU_PHYS_BASE + XNU_WIN_SIZE - PANIC_RESERVE)
 
 #define KERNEL_VIRT_BASE    0xFFFFFFF004000000ULL
 #define KERNEL_LINK_OFFSET  0x03000000ULL
@@ -138,6 +139,130 @@ static uint32_t
 be32(const uint8_t *p)
 {
 	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+
+static uint64_t
+be64(const uint8_t *p)
+{
+	return ((uint64_t)be32(p) << 32) | be32(p + 4);
+}
+
+static int
+s_starts_with(const char *s, const char *prefix)
+{
+	while (*prefix) {
+		if (*s++ != *prefix++) {
+			return 0;
+		}
+	}
+	return 1;
+}
+
+static int
+s_eq(const char *a, const char *b)
+{
+	while (*a && *a == *b) {
+		a++;
+		b++;
+	}
+	return *a == *b;
+}
+
+static int64_t
+psci_smc(uint64_t fn, uint64_t a1, uint64_t a2, uint64_t a3)
+{
+	register uint64_t x0 __asm__("x0") = fn;
+	register uint64_t x1 __asm__("x1") = a1;
+	register uint64_t x2 __asm__("x2") = a2;
+	register uint64_t x3 __asm__("x3") = a3;
+	__asm__ volatile ("smc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3) : :
+	    "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17");
+	return (int64_t)x0;
+}
+
+/* Parse /memory reg from lk2nd's FDT to find available DRAM size at XNU_PHYS_BASE */
+static uint64_t
+fdt_find_win_size(uint64_t fdt_pa, uint64_t *out_bank_base, uint64_t *out_bank_size)
+{
+	*out_bank_base = 0;
+	*out_bank_size = 0;
+	if (fdt_pa == 0) {
+		return XNU_WIN_DEFAULT;
+	}
+	const uint8_t *f = (const uint8_t *)fdt_pa;
+	if (be32(f) != 0xd00dfeedU) {
+		return XNU_WIN_DEFAULT;
+	}
+	uint32_t off_struct = be32(f + 8);
+	uint32_t off_strings = be32(f + 12);
+	uint32_t sz_struct = be32(f + 36);
+	const uint8_t *p = f + off_struct;
+	const uint8_t *end = p + sz_struct;
+	const char *strtab = (const char *)(f + off_strings);
+
+	int depth = 0, in_mem = 0;
+	uint32_t acells = 2, scells = 2;
+	uint64_t best = XNU_WIN_DEFAULT;
+
+	while (p + 4 <= end) {
+		uint32_t tok = be32(p);
+		p += 4;
+		if (tok == 1 /* FDT_BEGIN_NODE */) {
+			const char *name = (const char *)p;
+			size_t nlen = s_strlen(name);
+			p += (nlen + 4) & ~3u;
+			depth++;
+			if (depth == 2 && (s_eq(name, "memory") || s_starts_with(name, "memory@"))) {
+				in_mem = 1;
+			}
+		} else if (tok == 2 /* FDT_END_NODE */) {
+			if (depth == 2) {
+				in_mem = 0;
+			}
+			depth--;
+		} else if (tok == 3 /* FDT_PROP */) {
+			if (p + 8 > end) {
+				break;
+			}
+			uint32_t len = be32(p);
+			uint32_t nameoff = be32(p + 4);
+			const uint8_t *val = p + 8;
+			const char *pname = strtab + nameoff;
+			p += 8 + ((len + 3u) & ~3u);
+			if (depth == 1 && s_eq(pname, "#address-cells") && len == 4) {
+				acells = be32(val);
+			} else if (depth == 1 && s_eq(pname, "#size-cells") && len == 4) {
+				scells = be32(val);
+			} else if (in_mem && s_eq(pname, "reg")) {
+				uint32_t esz = (acells + scells) * 4u;
+				for (uint32_t off = 0; esz > 0 && off + esz <= len; off += esz) {
+					uint64_t b = (acells == 2) ? be64(val + off) : be32(val + off);
+					uint64_t s = (scells == 2) ? be64(val + off + acells * 4u) : be32(val + off + acells * 4u);
+					if (s > *out_bank_size) {
+						*out_bank_base = b;
+						*out_bank_size = s;
+					}
+					if (XNU_PHYS_BASE >= b && XNU_PHYS_BASE < b + s) {
+						uint64_t avail = (b + s) - XNU_PHYS_BASE;
+						avail &= ~0x01ffffffULL; /* 32 MiB aligned */
+						if (avail > XNU_WIN_MAX) {
+							avail = XNU_WIN_MAX;
+						}
+						if (avail >= XNU_WIN_DEFAULT) {
+							best = avail;
+						}
+					}
+				}
+			}
+		} else if (tok == 4 /* FDT_NOP */) {
+			continue;
+		} else if (tok == 9 /* FDT_END */) {
+			break;
+		} else {
+			break;
+		}
+	}
+	return best;
 }
 
 /* --- RGB24 framebuffer console (2x scale: 12x16 cells -> 90x120) --------- */
@@ -582,7 +707,7 @@ shim_main(uint64_t fdt_pa, uint64_t shim_pa, uint64_t payload_pa)
 {
 	fb_clear_all();
 	/* Subtle dark-blue header bar (10 rows) + RGB swatch */
-	fb_fill_rect(0, 0, FB_WIDTH, 10 * 8 * FB_SCALE, 0x0c, 0x18, 0x30);
+	fb_fill_rect(0, 0, FB_WIDTH, 11 * 8 * FB_SCALE, 0x0c, 0x18, 0x30);
 	fb_fill_rect(FB_WIDTH - 96, 12, 24, 24, 0xff, 0x00, 0x00);
 	fb_fill_rect(FB_WIDTH - 64, 12, 24, 24, 0x00, 0xff, 0x00);
 	fb_fill_rect(FB_WIDTH - 32, 12, 24, 24, 0x00, 0x00, 0xff);
@@ -591,10 +716,18 @@ shim_main(uint64_t fdt_pa, uint64_t shim_pa, uint64_t payload_pa)
 	fb_puts("EL="); fb_put_dec(rd_sysreg_currentel());
 	fb_puts(" MPIDR="); fb_put_hex(rd_sysreg_mpidr());
 	fb_puts(" CNTFRQ="); fb_put_dec(rd_sysreg_cntfrq());
+	int64_t psci_ver = psci_smc(0x84000000u, 0, 0, 0);
+	fb_puts(" PSCI="); fb_put_hex((uint64_t)psci_ver);
 	fb_puts("\nshim="); fb_put_hex(shim_pa);
 	fb_puts(" payload="); fb_put_hex(payload_pa);
-	fb_puts("\n");
+	uint64_t bank_base = 0, bank_size = 0;
+	uint64_t win_size = fdt_find_win_size(fdt_pa, &bank_base, &bank_size);
+	fb_puts(" win="); fb_put_dec(win_size >> 20); fb_puts("MB\n");
 	log_fdt_info(fdt_pa);
+	if (bank_size != 0) {
+		fb_puts("RAM bank="); fb_put_hex(bank_base);
+		fb_puts(" size="); fb_put_dec(bank_size >> 20); fb_puts("MB\n");
+	}
 
 	/* Validate appended XNUIMG01 payload */
 	const uint8_t *ph = (const uint8_t *)payload_pa;
@@ -721,12 +854,13 @@ shim_main(uint64_t fdt_pa, uint64_t shim_pa, uint64_t payload_pa)
 	uint64_t cntfrq = rd_sysreg_cntfrq();
 	uint64_t ranges[3] = { 0, GIC_IO_BASE, GIC_IO_SIZE };
 	uint64_t gic_reg[4] = { GICD_OFFSET, GICD_SIZE, GICC_OFFSET, GICC_SIZE };
-	uint64_t pram_reg[2] = { PANIC_LOG_BASE, PANIC_LOG_SIZE };
+	uint64_t panic_log_base = phys_base + win_size - PANIC_RESERVE;
+	uint64_t pram_reg[2] = { panic_log_base, PANIC_LOG_SIZE };
 	uint64_t fb24_prop[4] = { FB_BASE, FB_WIDTH, FB_HEIGHT, FB_STRIDE };
 	uint32_t disp_size[2] = { FB_WIDTH, FB_HEIGHT };
 	uint8_t zero16[16];
 	s_memset(zero16, 0, sizeof(zero16));
-	s_memset((void *)PANIC_LOG_BASE, 0, PANIC_LOG_SIZE);
+	s_memset((void *)panic_log_base, 0, PANIC_LOG_SIZE);
 
 	dt_begin(&w, "device-tree");
 	dt_prop_str(&w, "model", "iPhone10,6");
@@ -744,7 +878,7 @@ shim_main(uint64_t fdt_pa, uint64_t shim_pa, uint64_t payload_pa)
 	dt_begin(&w, "chosen");
 	dt_prop(&w, "random-seed", seed, sizeof(seed));
 	dt_prop_u64(&w, "dram-base", phys_base);
-	dt_prop_u64(&w, "dram-size", XNU_WIN_SIZE);
+	dt_prop_u64(&w, "dram-size", win_size);
 	dt_prop_u32(&w, "debug-enabled", 1);
 	dt_prop_u32(&w, "display-scale", 3);
 	dt_prop(&w, "display-size", disp_size, sizeof(disp_size));
@@ -865,8 +999,8 @@ shim_main(uint64_t fdt_pa, uint64_t shim_pa, uint64_t payload_pa)
 	ba->version = 2;
 	ba->virtBase = KERNEL_VIRT_BASE;
 	ba->physBase = phys_base;
-	ba->memSize = XNU_WIN_SIZE - PANIC_RESERVE;
-	ba->memSizeActual = XNU_WIN_SIZE - PANIC_RESERVE;
+	ba->memSize = win_size - PANIC_RESERVE;
+	ba->memSizeActual = win_size - PANIC_RESERVE;
 	ba->topOfKernelData = top;
 	ba->deviceTreeP = dt_pa - slide;
 	ba->deviceTreeLength = dt_len;
@@ -884,12 +1018,12 @@ shim_main(uint64_t fdt_pa, uint64_t shim_pa, uint64_t payload_pa)
 	fb_puts("\n");
 
 	/* Advance console cursor below header area */
-	st_get()->row = 10;
+	st_get()->row = 11;
 	st_get()->col = 0;
 
 	shim_flush_range(FB_BASE, FB_BASE + FB_SIZE);
 	shim_flush_range(phys_base, top);
-	shim_flush_range(PANIC_LOG_BASE, PANIC_LOG_BASE + PANIC_LOG_SIZE);
+	shim_flush_range(panic_log_base, panic_log_base + PANIC_LOG_SIZE);
 	shim_flush_range(shim_pa, shim_pa + 0x10000ULL);
 	shim_jump_xnu(entry_va + slide, ba_pa);
 }

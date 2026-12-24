@@ -188,6 +188,10 @@ psci_smp_cpu_reached(uint32_t stage)
 void
 psci_smp_cpu_running(void)
 {
+	char line[80];
+	snprintf(line, sizeof(line), "hakios: psci cpu %d RUNNING (MPIDR 0x%llx)\n",
+	    cpu_number(), __builtin_arm_rsr64("MPIDR_EL1") & 0xffffffULL);
+	loader_log_line(line);
 	psci_smp_cpu_reached(PSCI_SMP_CPU_RUNNING);
 	/*
 	 * A core whose start was given up on, arriving after the others were told to stop: its own interrupt controller's
@@ -271,6 +275,11 @@ psci_smp_start_cpu(int cpu)
 	} else {
 		status = psci_call(PSCI_CPU_ON, phys_id, entry, 0);
 	}
+	{
+		char line[120];
+		snprintf(line, sizeof(line), "hakios: psci CPU_ON cpu %d returned %lld (%s)\n", cpu, status, psci_error(status));
+		loader_log_line(line);
+	}
 	if (status != 0) {
 		os_atomic_andnot(&psci_smp_started, 1u << cpu, relaxed);
 		os_atomic_store(&psci_smp_cpu_stage[cpu], 0, release);
@@ -279,7 +288,11 @@ psci_smp_start_cpu(int cpu)
 		return KERN_FAILURE;
 	}
 
-	clock_interval_to_deadline(PSCI_SMP_START_SECONDS, NSEC_PER_SEC, &deadline);
+	uint64_t freq = __builtin_arm_rsr64("CNTFRQ_EL0");
+	uint64_t start_ticks = __builtin_arm_rsr64("CNTVCT_EL0");
+	uint64_t end_ticks = start_ticks + (uint64_t)PSCI_SMP_START_SECONDS * freq;
+	(void)now;
+	(void)deadline;
 	do {
 		stage = os_atomic_load(&psci_smp_cpu_stage[cpu], acquire);
 		if (stage >= PSCI_SMP_CPU_RUNNING) {
@@ -295,9 +308,12 @@ psci_smp_start_cpu(int cpu)
 		if (faulted) {
 			break;
 		}
-		delay_for_interval(1, NSEC_PER_MSEC);
-		now = mach_absolute_time();
-	} while (now < deadline);
+		/* Spin on CNTVCT_EL0 rather than delay_for_interval() so we do not block if timer IRQ is masked */
+		uint64_t wait_until = __builtin_arm_rsr64("CNTVCT_EL0") + (freq / 1000u);
+		while (__builtin_arm_rsr64("CNTVCT_EL0") < wait_until) {
+			__asm__ volatile ("yield");
+		}
+	} while (__builtin_arm_rsr64("CNTVCT_EL0") < end_ticks);
 
 	if (faulted) {
 		struct psci_smp_start_fault *f = &psci_smp_start_fault;

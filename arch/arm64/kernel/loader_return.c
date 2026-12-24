@@ -340,7 +340,7 @@ static volatile uint8_t *fb24_base;
 static uint32_t fb24_width, fb24_height, fb24_stride;
 static uint32_t fb24_cols, fb24_rows, fb24_col, fb24_row;
 static const uint32_t fb24_scale = 2;      /* 12x16 cells -> 90x120 on 1080x1920 */
-static const uint32_t fb24_top_row = 10;   /* leave rows 0..9 for the boot shim banner */
+static const uint32_t fb24_top_row = 11;   /* leave rows 0..10 for the boot shim banner */
 
 static const uint8_t fb24_font5x7[95][7] = {
 	{0x00,0x00,0x00,0x00,0x00,0x00,0x00}, /* ' ' */

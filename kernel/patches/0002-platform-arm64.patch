@@ -1598,8 +1598,8 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
  #endif
  	bool is_user = PSR64_IS_USER(get_saved_state_cpsr(state));
  
-+	if (is_user && class != ESR_EC_SVC_64) {
-+		/* hakios: the first user-mode faults, on one line each, before they become signals */
++	if (is_user && class != ESR_EC_SVC_64 && (esr & 0x3f) != 0x07) {
++		/* hakios: the first non-demand-paging user-mode faults, on one line each, before they become signals */
 +		static uint32_t hk_user_faults;
 +		if (hk_user_faults++ < 16) {
 +			char line[200];

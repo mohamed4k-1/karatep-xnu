@@ -494,10 +494,10 @@ start_with_stack(long *stack)
 			"ps",
 			"id",
 			"memory 16",
-			"threads 8",
-			"locks 8",
-			"mach 5000",
 			"uptime",
+			"mach 5000",
+			"threads 8",
+			"locks 4",
 		};
 		for (size_t i = 0; i < sizeof(demo_cmds) / sizeof(demo_cmds[0]); i++) {
 			char buf[64];

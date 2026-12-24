@@ -3486,13 +3486,27 @@ MiniIOMobileFramebufferShow(const uint8_t * pixels, uint32_t width, uint32_t hei
 	uint32_t rows = height < vinfo.v_height ? height : (uint32_t) vinfo.v_height;
 
 	if (vinfo.v_baseaddr == 0 || vinfo.v_depth != 32) {
-		return;
+		if (vinfo.v_baseaddr == 0 || vinfo.v_depth != 24) {
+			return;
+		}
 	}
 	if (!graphics) {
 		/* Direct GPU presentation bypasses drawLayer's console handover. */
 		graphics = true;
 		PE_initialize_console(NULL, kPEGraphicsMode);
 		PE_initialize_console(NULL, kPEReleaseScreen);
+	}
+	if (vinfo.v_depth == 24) {
+		for (uint32_t y = 0; y < rows; y++) {
+			volatile uint8_t *dst = (volatile uint8_t *) (vinfo.v_baseaddr + (size_t) y * vinfo.v_rowbytes);
+			const uint8_t *src = pixels + (size_t) y * rowBytes;
+			for (uint32_t x = 0; x < columns; x++) {
+				dst[x * 3 + 0] = src[x * 4 + 2];        /* R */
+				dst[x * 3 + 1] = src[x * 4 + 1];        /* G */
+				dst[x * 3 + 2] = src[x * 4 + 0];        /* B */
+			}
+		}
+		return;
 	}
 	for (uint32_t y = 0; y < rows; y++) {
 		memcpy((void *) (vinfo.v_baseaddr + (size_t) y * vinfo.v_rowbytes), pixels + (size_t) y * rowBytes,
@@ -3504,7 +3518,7 @@ MiniIOMobileFramebufferShow(const uint8_t * pixels, uint32_t width, uint32_t hei
 extern "C" void
 MiniIOMobileFramebufferPanel(uint32_t * width, uint32_t * height)
 {
-	bool usable = vinfo.v_baseaddr != 0 && vinfo.v_depth == 32;
+	bool usable = vinfo.v_baseaddr != 0 && (vinfo.v_depth == 32 || vinfo.v_depth == 24);
 
 	*width = usable ? (uint32_t) vinfo.v_width : 0;
 	*height = usable ? (uint32_t) vinfo.v_height : 0;
