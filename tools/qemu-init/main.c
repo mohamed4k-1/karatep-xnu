@@ -484,6 +484,39 @@ start_with_stack(long *stack)
 	about();
 	say("  the kernel ran exec, devfs and the console for it: all is well.\n");
 	say("================================================================\n");
+#ifdef KARATEP_AUTO_DEMO
+	say("--- karatep XNU auto-checks (PID 1 userspace!) ---\n");
+	{
+		static const char *const demo_cmds[] = {
+			"ls /",
+			"cat /etc/motd",
+			"df",
+			"ps",
+			"id",
+			"memory 16",
+			"threads 8",
+			"locks 8",
+			"mach 5000",
+			"uptime",
+		};
+		for (size_t i = 0; i < sizeof(demo_cmds) / sizeof(demo_cmds[0]); i++) {
+			char buf[64];
+			size_t n = length(demo_cmds[i]);
+			for (size_t j = 0; j < n && j < sizeof(buf) - 1; j++) {
+				buf[j] = demo_cmds[i][j];
+			}
+			buf[n < sizeof(buf) - 1 ? n : sizeof(buf) - 1] = '\0';
+			say("\n# ");
+			say(buf);
+			say("\n");
+			run(buf);
+		}
+		say("\n=== DARWIN 26 USERLAND ALIVE ON KARATEP (8x A53) ===\n");
+	}
+	for (;;) {
+		syscall6(SYS_sigsuspend, 0, 0, 0, 0, 0, 0);
+	}
+#endif
 	if (fd < 0) {
 		for (;;) {
 			syscall6(SYS_sigsuspend, 0, 0, 0, 0, 0, 0);

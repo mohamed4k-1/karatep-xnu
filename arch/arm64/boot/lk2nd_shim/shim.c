@@ -581,8 +581,8 @@ void
 shim_main(uint64_t fdt_pa, uint64_t shim_pa, uint64_t payload_pa)
 {
 	fb_clear_all();
-	/* Subtle dark-blue header bar + RGB swatch (confirms r8g8b8 vs b8g8r8 visually) */
-	fb_fill_rect(0, 0, FB_WIDTH, 8 * 8 * FB_SCALE, 0x0c, 0x18, 0x30);
+	/* Subtle dark-blue header bar (10 rows) + RGB swatch */
+	fb_fill_rect(0, 0, FB_WIDTH, 10 * 8 * FB_SCALE, 0x0c, 0x18, 0x30);
 	fb_fill_rect(FB_WIDTH - 96, 12, 24, 24, 0xff, 0x00, 0x00);
 	fb_fill_rect(FB_WIDTH - 64, 12, 24, 24, 0x00, 0xff, 0x00);
 	fb_fill_rect(FB_WIDTH - 32, 12, 24, 24, 0x00, 0x00, 0xff);
@@ -642,7 +642,25 @@ shim_main(uint64_t fdt_pa, uint64_t shim_pa, uint64_t payload_pa)
 	uint64_t slide = phys_base - KERNEL_VIRT_BASE;
 	uint64_t kern_lo = vm_lo + slide;
 	uint64_t kern_hi = (vm_hi + slide + PAGE_SIZE_MAX - 1) & ~(PAGE_SIZE_MAX - 1);
-	uint64_t dt_pa = kern_hi;
+
+	/* Check for optional appended APFS ramdisk ("XNURD001" + u64 len) aligned to 4K after kernel */
+	uint64_t rd_off = (16ULL + kern_size + 4095ULL) & ~4095ULL;
+	const uint8_t *rd_hdr = ph + rd_off;
+	uint64_t rd_src_len = 0, rd_pa = 0, rd_size = 0;
+	if (match_magic8(rd_hdr, "XNURD001")) {
+		rd_src_len = *(const uint64_t *)(rd_hdr + 8);
+		if (rd_src_len > 0 && rd_src_len < (256ULL << 20)) {
+			rd_pa = kern_hi;
+			rd_size = (rd_src_len + PAGE_SIZE_MAX - 1) & ~(PAGE_SIZE_MAX - 1);
+			s_memset((void *)rd_pa, 0, rd_size);
+			s_memcpy((void *)rd_pa, rd_hdr + 16, rd_src_len);
+			fb_puts("RAMDisk: "); fb_put_hex(rd_pa);
+			fb_puts(" size="); fb_put_dec(rd_src_len);
+			fb_puts(" ("); fb_put_dec(rd_size); fb_puts(" aligned)\n");
+		}
+	}
+
+	uint64_t dt_pa = rd_size ? (rd_pa + rd_size) : kern_hi;
 	uint64_t dt_max = 0x10000ULL;
 	uint64_t ba_pa = dt_pa + dt_max;
 	uint64_t top = ba_pa + PAGE_SIZE_MAX;
@@ -756,6 +774,10 @@ shim_main(uint64_t fdt_pa, uint64_t shim_pa, uint64_t payload_pa)
 	dt_begin(&w, "manifest-properties");
 	dt_end(&w);
 	dt_begin(&w, "memory-map");
+	if (rd_size != 0) {
+		uint64_t rd_prop[2] = { rd_pa, rd_size };
+		dt_prop(&w, "RAMDisk", rd_prop, sizeof(rd_prop));
+	}
 	dt_end(&w);
 	dt_end(&w);
 
@@ -780,20 +802,39 @@ shim_main(uint64_t fdt_pa, uint64_t shim_pa, uint64_t payload_pa)
 	dt_prop(&w, "reg", pram_reg, sizeof(pram_reg));
 	dt_end(&w);
 
+	/* All 8 Cortex-A53 cores on MSM8937: cluster 1 (0x100..0x103, 1.4 GHz) and cluster 0 (0x000..0x003, 1.1 GHz).
+	 * Boot core MUST be listed first as cpu0 ("running"); others are started via PSCI CPU_ON ("waiting"). */
+	uint32_t boot_mpidr = (uint32_t)(rd_sysreg_mpidr() & 0xffffffu);
+	static const uint32_t all_mpidrs[8] = { 0x100, 0x101, 0x102, 0x103, 0x000, 0x001, 0x002, 0x003 };
+	uint32_t ordered[8];
+	int ncpus = 0;
+	ordered[ncpus++] = boot_mpidr;
+	for (int i = 0; i < 8; i++) {
+		if (all_mpidrs[i] != boot_mpidr && ncpus < 8) {
+			ordered[ncpus++] = all_mpidrs[i];
+		}
+	}
+	fb_puts("SMP: "); fb_put_dec((uint64_t)ncpus);
+	fb_puts("x A53  boot="); fb_put_hex(boot_mpidr);
+	fb_puts("\n");
+
 	dt_begin(&w, "cpus");
-	dt_begin(&w, "cpu0");
-	dt_prop_str(&w, "device_type", "cpu");
-	dt_prop_str(&w, "state", "running");
-	dt_prop_u32(&w, "reg", (uint32_t)(rd_sysreg_mpidr() & 0xffffffu));
-	dt_prop_u32(&w, "cpu-id", 0);
-	dt_prop_u64(&w, "timebase-frequency", cntfrq);
-	dt_prop_u64(&w, "fixed-frequency", cntfrq);
-	dt_prop_u64(&w, "clock-frequency", 1401000000ULL);
-	dt_prop_u64(&w, "bus-frequency", 100000000ULL);
-	dt_prop_u64(&w, "memory-frequency", 100000000ULL);
-	dt_prop_u64(&w, "peripheral-frequency", 24000000ULL);
-	dt_prop_u32(&w, "cluster-type", 'P');
-	dt_end(&w);
+	for (int i = 0; i < ncpus; i++) {
+		char cname[5] = { 'c', 'p', 'u', (char)('0' + i), 0 };
+		dt_begin(&w, cname);
+		dt_prop_str(&w, "device_type", "cpu");
+		dt_prop_str(&w, "state", i == 0 ? "running" : "waiting");
+		dt_prop_u32(&w, "reg", ordered[i]);
+		dt_prop_u32(&w, "cpu-id", (uint32_t)i);
+		dt_prop_u64(&w, "timebase-frequency", cntfrq);
+		dt_prop_u64(&w, "fixed-frequency", cntfrq);
+		dt_prop_u64(&w, "clock-frequency", (ordered[i] & 0x100u) ? 1401000000ULL : 1094400000ULL);
+		dt_prop_u64(&w, "bus-frequency", 100000000ULL);
+		dt_prop_u64(&w, "memory-frequency", 100000000ULL);
+		dt_prop_u64(&w, "peripheral-frequency", 24000000ULL);
+		dt_prop_u32(&w, "cluster-type", (ordered[i] & 0x100u) ? 'P' : 'E');
+		dt_end(&w);
+	}
 	dt_end(&w);
 
 	dt_begin(&w, "arm-io");
@@ -829,18 +870,21 @@ shim_main(uint64_t fdt_pa, uint64_t shim_pa, uint64_t payload_pa)
 	ba->topOfKernelData = top;
 	ba->deviceTreeP = dt_pa - slide;
 	ba->deviceTreeLength = dt_len;
-	static const char cmdline[] = "debug=0x8 cpus=1 -v tb24=0";
-	s_memcpy(ba->commandLine, cmdline, sizeof(cmdline));
+	if (rd_size != 0) {
+		static const char cmdline_rd[] = "debug=0x8 cpus=8 rd=md0 -v tb24=0";
+		s_memcpy(ba->commandLine, cmdline_rd, sizeof(cmdline_rd));
+	} else {
+		static const char cmdline_no_rd[] = "debug=0x8 cpus=8 -v tb24=0";
+		s_memcpy(ba->commandLine, cmdline_no_rd, sizeof(cmdline_no_rd));
+	}
 
-	fb_puts("DT len="); fb_put_dec(dt_len);
+	fb_puts("DT="); fb_put_dec(dt_len);
 	fb_puts(" ba="); fb_put_hex(ba_pa);
-	fb_puts(" top="); fb_put_hex(top);
-	fb_puts("\nJumping to XNU entry ");
-	fb_put_hex(entry_va + slide);
-	fb_puts(" ...\n");
+	fb_puts(" entry="); fb_put_hex(entry_va + slide);
+	fb_puts("\n");
 
 	/* Advance console cursor below header area */
-	st_get()->row = 8;
+	st_get()->row = 10;
 	st_get()->col = 0;
 
 	shim_flush_range(FB_BASE, FB_BASE + FB_SIZE);

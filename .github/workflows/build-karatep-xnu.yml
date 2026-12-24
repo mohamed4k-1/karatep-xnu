@@ -67,29 +67,52 @@ jobs:
           ls -lh ../xnu-12377-hakios/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837 || \
             ls -lh ../xnu-12377-hakios/BUILD/obj/mach.development.bcm2837
 
-      - name: Build lk2nd_shim and pack boot-xnu.img
+      - name: Build root.apfs (PID 1 /sbin/launchd), lk2nd_shim, and pack boot-xnu-v2.img
         working-directory: hakios
         env:
           LLVM_BIN: /usr/lib/llvm-20/bin
         run: |
           set -euo pipefail
+          # Build minimal freestanding arm64 Mach-O /sbin/launchd with KARATEP_AUTO_DEMO
+          L=/usr/lib/llvm-20/bin
+          W=$(mktemp -d)
+          trap 'rm -rf "$W"' EXIT
+          objs=()
+          for c in tools/qemu-init/*.c; do
+            IPHONEOS_DEPLOYMENT_TARGET=16.5 "$L/clang" -target arm64-apple-darwin -O2 -ffreestanding -fno-builtin \
+              -fno-stack-protector -DKARATEP_AUTO_DEMO -Wall -Wextra -c "$c" -o "$W/$(basename "$c" .c).o"
+            objs+=("$W/$(basename "$c" .c).o")
+          done
+          "$L/ld64.lld" -arch arm64 -platform_version 2 16.5 16.5 -e _start -no_adhoc_codesign -no_fixup_chains \
+            -o "$W/init.lld" "${objs[@]}"
+          mkdir -p "$W/root/sbin" "$W/root/dev" "$W/root/etc" "$W/root/mnt" "$W/root/tmp"
+          printf '%s\n' "hakios XNU 12377.121.6 (Darwin 26) on Lenovo K6 Note (karatep / MSM8937)" \
+            "8x Cortex-A53 ARMv8.0-A | 4K pages | GICv2 | APFS root (/dev/md0)" > "$W/root/etc/motd"
+          python3 kernel/host/llvm/place-kernel.py --program "$W/init.lld" "$W/root/sbin/launchd" > /dev/null
+          chmod 755 "$W/root/sbin/launchd"
+          python3 tools/apfs/mkapfs.py -o "$RUNNER_TEMP/root.apfs" Root="$W/root" | tail -1
+          ls -lh "$RUNNER_TEMP/root.apfs"
+
           arch/arm64/boot/lk2nd_shim/build.sh
           KERNEL=$(ls ../xnu-12377-hakios/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837 ../xnu-12377-hakios/BUILD/obj/mach.development.bcm2837 2>/dev/null | head -n 1)
           echo "Using kernel: $KERNEL"
           python3 arch/arm64/boot/lk2nd_shim/pack_bootimg.py \
             --shim arch/arm64/boot/lk2nd_shim/build/shim.bin \
             --kernel "$KERNEL" \
-            --out "$RUNNER_TEMP/boot-xnu.img"
+            --ramdisk "$RUNNER_TEMP/root.apfs" \
+            --dtb arch/arm64/boot/lk2nd_shim/msm8937-lenovo-karatep.dtb \
+            --out "$RUNNER_TEMP/boot-xnu-v2.img"
           cp "$KERNEL" "$RUNNER_TEMP/mach.development.bcm2837"
-          ls -lh "$RUNNER_TEMP/boot-xnu.img" "$RUNNER_TEMP/mach.development.bcm2837"
+          ls -lh "$RUNNER_TEMP/boot-xnu-v2.img" "$RUNNER_TEMP/mach.development.bcm2837" "$RUNNER_TEMP/root.apfs"
 
       - name: Upload build artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: karatep-xnu-m1
+          name: karatep-xnu-m2
           path: |
-            ${{ runner.temp }}/boot-xnu.img
+            ${{ runner.temp }}/boot-xnu-v2.img
+            ${{ runner.temp }}/root.apfs
             ${{ runner.temp }}/mach.development.bcm2837
             xnu-12377-hakios-deps/build.log
             xnu-12377-hakios-deps/exporthdrs.log
