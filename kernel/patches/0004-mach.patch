@@ -164,7 +164,21 @@ diff --git a/osfmk/ipc/ipc_policy.c b/osfmk/ipc/ipc_policy.c
  #endif /* DEVELOPMENT || DEBUG */
  #endif /* IPC_HAS_LEGACY_MACH_MSG_TRAP */
  
-@@ -2031,6 +2032,28 @@ ipc_sec_policy_configs_validate(void)
+@@ -408,6 +409,13 @@ ipc_policy_allow_legacy_send_trap(
+ 	mach_msg_id_t           msgid,
+ 	mach_msg_option64_t     opts)
+ {
++#if DEVELOPMENT || DEBUG
++	if (allow_legacy_mach_msg) {
++		/* Allow legacy mach_msg_trap() even when MACH64_POLICY_ENHANCED is set */
++		return MACH_MSG_SUCCESS;
++	}
++#endif /* DEVELOPMENT || DEBUG */
++
+ 	/* equivalent to ENHANCED_V0 */
+ 	if ((opts & MACH64_POLICY_ENHANCED) == 0) {
+ #if __x86_64__
+@@ -2031,6 +2039,28 @@ ipc_sec_policy_configs_validate(void)
  STARTUP(TUNABLES, STARTUP_RANK_LAST, ipc_sec_policy_configs_validate);
  #endif /* DEVELOPMENT || DEBUG */
  
