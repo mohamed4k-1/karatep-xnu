@@ -26,6 +26,7 @@
 #include <sys/systm.h>
 
 extern void loader_log_line(const char *line);
+extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 
 /* msm8937.dtsi verified addresses */
 #define SDHC1_HC_BASE           0x07824900ULL
