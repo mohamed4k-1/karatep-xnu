@@ -70,14 +70,20 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 #define SDHCI_CLK_INT_EN        (1u << 0)
 #define SDHCI_CLK_INT_STABLE    (1u << 1)
 #define SDHCI_CLK_SD_EN         (1u << 2)
+#define SDHCI_SWRST_ALL         (1u << 24)
+#define SDHCI_SWRST_CMD         (1u << 25)
+#define SDHCI_SWRST_DATA        (1u << 26)
 #define SDHCI_HOST_DMA_MASK     (0x18u)
 #define SDHCI_PWR_ON            (1u << 0)
 #define SDHCI_PWR_180           (5u << 1)
+#define SDHCI_VENDOR_SPEC       0x10c
+#define SDHCI_VENDOR_SPEC_FUNC2 0x11c
 
 #define SDHCI_CMD_INHIBIT       (1u << 0)
 #define SDHCI_DATA_INHIBIT      (1u << 1)
 #define SDHCI_TRNS_READ         (1u << 4)
 #define SDHCI_CMD_RESP_SHORT    (2u << 0)
+#define SDHCI_CMD_RESP_BUSY     (3u << 0)
 #define SDHCI_CMD_CRC           (1u << 3)
 #define SDHCI_CMD_INDEX         (1u << 4)
 #define SDHCI_CMD_DATA          (1u << 5)
@@ -114,19 +120,46 @@ static int emmc_bmajor = -1, emmc_cmajor = -1;
 struct sdhci_diag {
 	int step;       /* 1=inhibit, 2=resp, 3=data_avail, 4=data_end */
 	uint32_t st;
+	uint32_t st_end;
 	uint32_t ps;
 	uint32_t r0;
 	uint32_t words;
+	uint32_t us;
 };
+
+static uint64_t
+cntfreq_safe(void)
+{
+	uint64_t f = __builtin_arm_rsr64("CNTFRQ_EL0");
+	return f ? f : 19200000ULL;
+}
 
 static uint64_t
 cntvct_deadline_ms(uint32_t ms)
 {
-	uint64_t f = __builtin_arm_rsr64("CNTFRQ_EL0");
-	if (f == 0) {
-		f = 19200000ULL;
+	return __builtin_arm_rsr64("CNTVCT_EL0") + (cntfreq_safe() * (uint64_t)ms) / 1000ULL;
+}
+
+static uint32_t
+cntvct_elapsed_us(uint64_t t0)
+{
+	uint64_t now = __builtin_arm_rsr64("CNTVCT_EL0");
+	return (uint32_t)(((now - t0) * 1000000ULL) / cntfreq_safe());
+}
+
+static void
+sdhci_swreset_lines(uint32_t mask)
+{
+	uint32_t clkw = mmio_r32(sdhc1_va, SDHCI_CLK_CTRL_W) & 0x00ffffffu;
+	mmio_w32(sdhc1_va, SDHCI_CLK_CTRL_W, clkw | mask);
+	__asm__ volatile ("dsb sy" ::: "memory");
+	uint64_t until = cntvct_deadline_ms(20);
+	while (mmio_r32(sdhc1_va, SDHCI_CLK_CTRL_W) & mask) {
+		if (__builtin_arm_rsr64("CNTVCT_EL0") >= until) {
+			break;
+		}
+		__asm__ volatile ("yield");
 	}
-	return __builtin_arm_rsr64("CNTVCT_EL0") + (f * (uint64_t)ms) / 1000ULL;
 }
 
 static void
@@ -168,57 +201,76 @@ klog_msg(const char *s)
 	loader_log_line(s);
 }
 
-/* Send a non-data R1 command (e.g. CMD13 SEND_STATUS) to probe eMMC state. */
+/* Send a non-data R1/R1b command (e.g. CMD13 SEND_STATUS, CMD7 SELECT_CARD). */
 static int
-emmc_send_r1_diag(uint16_t cmd, uint32_t arg, struct sdhci_diag *d)
+emmc_send_r1_diag(uint16_t cmd, uint32_t arg, uint16_t resp_flags, struct sdhci_diag *d)
 {
+	uint64_t t0 = __builtin_arm_rsr64("CNTVCT_EL0");
 	uint64_t until;
 
 	d->step = 1;
 	d->st = 0;
+	d->st_end = 0;
 	d->ps = mmio_r32(sdhc1_va, SDHCI_PRESENT_STATE);
 	d->r0 = 0;
 	d->words = 0;
+	d->us = 0;
 
 	if (sdhc1_va == 0) {
 		return ENXIO;
 	}
 	until = cntvct_deadline_ms(50);
-	while (mmio_r32(sdhc1_va, SDHCI_PRESENT_STATE) & SDHCI_CMD_INHIBIT) {
+	while (mmio_r32(sdhc1_va, SDHCI_PRESENT_STATE) & (SDHCI_CMD_INHIBIT | SDHCI_DATA_INHIBIT)) {
 		if (__builtin_arm_rsr64("CNTVCT_EL0") >= until) {
 			d->ps = mmio_r32(sdhc1_va, SDHCI_PRESENT_STATE);
 			d->st = mmio_r32(sdhc1_va, SDHCI_INT_STATUS);
+			d->st_end = d->st;
+			d->us = cntvct_elapsed_us(t0);
 			return ETIMEDOUT;
 		}
 		__asm__ volatile ("yield");
 	}
 
+	/* Ensure PIO mode (clear DMA bits), clear stale status, mask IRQ signal lines */
+	uint32_t hcw = mmio_r32(sdhc1_va, SDHCI_HOST_CTRL_W);
+	if (hcw & SDHCI_HOST_DMA_MASK) {
+		mmio_w32(sdhc1_va, SDHCI_HOST_CTRL_W, hcw & ~SDHCI_HOST_DMA_MASK);
+	}
+	mmio_w32(sdhc1_va, SDHCI_INT_SIGNAL, 0);
 	mmio_w32(sdhc1_va, SDHCI_INT_STATUS, 0xffffffffu);
 	mmio_w32(sdhc1_va, SDHCI_INT_ENABLE, SDHCI_INT_ENABLE_MASK);
 	mmio_w32(sdhc1_va, SDHCI_ARGUMENT, arg);
+	__asm__ volatile ("dsb sy" ::: "memory");
 	mmio_w16(sdhc1_va, SDHCI_COMMAND, ((uint16_t)cmd << 8) | SDHCI_CMD_INDEX |
-	    SDHCI_CMD_CRC | SDHCI_CMD_RESP_SHORT);
+	    SDHCI_CMD_CRC | resp_flags);
+	__asm__ volatile ("dsb sy" ::: "memory");
 
 	d->step = 2;
-	until = cntvct_deadline_ms(50);
+	until = cntvct_deadline_ms(100);
 	for (;;) {
 		uint32_t st = mmio_r32(sdhc1_va, SDHCI_INT_STATUS);
 		d->st = st;
 		if (st & SDHCI_INT_ERROR) {
 			d->ps = mmio_r32(sdhc1_va, SDHCI_PRESENT_STATE);
 			d->r0 = mmio_r32(sdhc1_va, SDHCI_RESPONSE);
+			d->st_end = mmio_r32(sdhc1_va, SDHCI_INT_STATUS);
+			d->us = cntvct_elapsed_us(t0);
 			mmio_w32(sdhc1_va, SDHCI_INT_STATUS, st);
 			return EIO;
 		}
 		if (st & SDHCI_INT_RESPONSE) {
 			d->r0 = mmio_r32(sdhc1_va, SDHCI_RESPONSE);
 			d->ps = mmio_r32(sdhc1_va, SDHCI_PRESENT_STATE);
-			mmio_w32(sdhc1_va, SDHCI_INT_STATUS, SDHCI_INT_RESPONSE);
+			d->st_end = mmio_r32(sdhc1_va, SDHCI_INT_STATUS);
+			mmio_w32(sdhc1_va, SDHCI_INT_STATUS, SDHCI_INT_RESPONSE | SDHCI_INT_DATA_END);
+			d->us = cntvct_elapsed_us(t0);
 			return 0;
 		}
 		if (__builtin_arm_rsr64("CNTVCT_EL0") >= until) {
 			d->ps = mmio_r32(sdhc1_va, SDHCI_PRESENT_STATE);
 			d->r0 = mmio_r32(sdhc1_va, SDHCI_RESPONSE);
+			d->st_end = mmio_r32(sdhc1_va, SDHCI_INT_STATUS);
+			d->us = cntvct_elapsed_us(t0);
 			return ETIMEDOUT;
 		}
 		__asm__ volatile ("yield");
@@ -229,6 +281,7 @@ emmc_send_r1_diag(uint16_t cmd, uint32_t arg, struct sdhci_diag *d)
 static int
 emmc_read_sector_diag(uint32_t lba, uint8_t *buf, struct sdhci_diag *d)
 {
+	uint64_t t0 = __builtin_arm_rsr64("CNTVCT_EL0");
 	uint64_t until;
 	struct sdhci_diag local;
 
@@ -237,9 +290,11 @@ emmc_read_sector_diag(uint32_t lba, uint8_t *buf, struct sdhci_diag *d)
 	}
 	d->step = 1;
 	d->st = 0;
+	d->st_end = 0;
 	d->ps = 0;
 	d->r0 = 0;
 	d->words = 0;
+	d->us = 0;
 
 	if (sdhc1_va == 0) {
 		return ENXIO;
@@ -250,6 +305,8 @@ emmc_read_sector_diag(uint32_t lba, uint8_t *buf, struct sdhci_diag *d)
 		if (__builtin_arm_rsr64("CNTVCT_EL0") >= until) {
 			d->ps = mmio_r32(sdhc1_va, SDHCI_PRESENT_STATE);
 			d->st = mmio_r32(sdhc1_va, SDHCI_INT_STATUS);
+			d->st_end = d->st;
+			d->us = cntvct_elapsed_us(t0);
 			return ETIMEDOUT;
 		}
 		__asm__ volatile ("yield");
@@ -262,6 +319,7 @@ emmc_read_sector_diag(uint32_t lba, uint8_t *buf, struct sdhci_diag *d)
 	}
 
 	/* Clear any stale interrupt status bits and enable polled status reporting */
+	mmio_w32(sdhc1_va, SDHCI_INT_SIGNAL, 0);
 	mmio_w32(sdhc1_va, SDHCI_INT_STATUS, 0xffffffffu);
 	mmio_w32(sdhc1_va, SDHCI_INT_ENABLE, SDHCI_INT_ENABLE_MASK);
 
@@ -269,8 +327,10 @@ emmc_read_sector_diag(uint32_t lba, uint8_t *buf, struct sdhci_diag *d)
 	mmio_w16(sdhc1_va, SDHCI_BLOCK_COUNT, 1);
 	mmio_w32(sdhc1_va, SDHCI_ARGUMENT, lba);
 	mmio_w16(sdhc1_va, SDHCI_TRANSFER_MODE, SDHCI_TRNS_READ);
+	__asm__ volatile ("dsb sy" ::: "memory");
 	mmio_w16(sdhc1_va, SDHCI_COMMAND, (17u << 8) | SDHCI_CMD_DATA | SDHCI_CMD_INDEX |
 	    SDHCI_CMD_CRC | SDHCI_CMD_RESP_SHORT);
+	__asm__ volatile ("dsb sy" ::: "memory");
 
 	/* Wait for CMD17 response */
 	d->step = 2;
@@ -281,6 +341,8 @@ emmc_read_sector_diag(uint32_t lba, uint8_t *buf, struct sdhci_diag *d)
 		if (st & SDHCI_INT_ERROR) {
 			d->ps = mmio_r32(sdhc1_va, SDHCI_PRESENT_STATE);
 			d->r0 = mmio_r32(sdhc1_va, SDHCI_RESPONSE);
+			d->st_end = mmio_r32(sdhc1_va, SDHCI_INT_STATUS);
+			d->us = cntvct_elapsed_us(t0);
 			mmio_w32(sdhc1_va, SDHCI_INT_STATUS, st);
 			return EIO;
 		}
@@ -292,6 +354,8 @@ emmc_read_sector_diag(uint32_t lba, uint8_t *buf, struct sdhci_diag *d)
 		if (__builtin_arm_rsr64("CNTVCT_EL0") >= until) {
 			d->ps = mmio_r32(sdhc1_va, SDHCI_PRESENT_STATE);
 			d->r0 = mmio_r32(sdhc1_va, SDHCI_RESPONSE);
+			d->st_end = mmio_r32(sdhc1_va, SDHCI_INT_STATUS);
+			d->us = cntvct_elapsed_us(t0);
 			return ETIMEDOUT;
 		}
 		__asm__ volatile ("yield");
@@ -305,6 +369,8 @@ emmc_read_sector_diag(uint32_t lba, uint8_t *buf, struct sdhci_diag *d)
 		d->st = st;
 		if (st & SDHCI_INT_ERROR) {
 			d->ps = mmio_r32(sdhc1_va, SDHCI_PRESENT_STATE);
+			d->st_end = mmio_r32(sdhc1_va, SDHCI_INT_STATUS);
+			d->us = cntvct_elapsed_us(t0);
 			mmio_w32(sdhc1_va, SDHCI_INT_STATUS, st);
 			return EIO;
 		}
@@ -314,6 +380,8 @@ emmc_read_sector_diag(uint32_t lba, uint8_t *buf, struct sdhci_diag *d)
 		}
 		if (__builtin_arm_rsr64("CNTVCT_EL0") >= until) {
 			d->ps = mmio_r32(sdhc1_va, SDHCI_PRESENT_STATE);
+			d->st_end = mmio_r32(sdhc1_va, SDHCI_INT_STATUS);
+			d->us = cntvct_elapsed_us(t0);
 			return ETIMEDOUT;
 		}
 		__asm__ volatile ("yield");
@@ -337,16 +405,22 @@ emmc_read_sector_diag(uint32_t lba, uint8_t *buf, struct sdhci_diag *d)
 		d->st = st;
 		if (st & SDHCI_INT_ERROR) {
 			d->ps = mmio_r32(sdhc1_va, SDHCI_PRESENT_STATE);
+			d->st_end = mmio_r32(sdhc1_va, SDHCI_INT_STATUS);
+			d->us = cntvct_elapsed_us(t0);
 			mmio_w32(sdhc1_va, SDHCI_INT_STATUS, st);
 			return EIO;
 		}
 		if (st & SDHCI_INT_DATA_END) {
 			d->ps = mmio_r32(sdhc1_va, SDHCI_PRESENT_STATE);
+			d->st_end = mmio_r32(sdhc1_va, SDHCI_INT_STATUS);
 			mmio_w32(sdhc1_va, SDHCI_INT_STATUS, SDHCI_INT_DATA_END);
+			d->us = cntvct_elapsed_us(t0);
 			return 0;
 		}
 		if (__builtin_arm_rsr64("CNTVCT_EL0") >= until) {
 			d->ps = mmio_r32(sdhc1_va, SDHCI_PRESENT_STATE);
+			d->st_end = mmio_r32(sdhc1_va, SDHCI_INT_STATUS);
+			d->us = cntvct_elapsed_us(t0);
 			return ETIMEDOUT;
 		}
 		__asm__ volatile ("yield");
@@ -637,11 +711,12 @@ probe_ft5x06_readonly(void)
 
 	bool found = false;
 	if (ft5x06_read_reg(0x00, &mode) == 0 &&
-	    ft5x06_read_reg(0x02, &pts) == 0 &&
 	    ft5x06_read_reg(0xa3, &chip) == 0 &&
 	    ft5x06_read_reg(0xa6, &fw) == 0 &&
 	    ft5x06_read_reg(0xa8, &vid) == 0) {
 		found = true;
+		spin_ms(20);
+		(void)ft5x06_read_reg(0x02, &pts);
 		snprintf(line, sizeof(line), "ft5x06: FOUND 0x38! mode=0x%02x pts=%u chip=0x%02x fw=0x%02x vid=0x%02x\n",
 		    mode, (unsigned)(pts & 0x0f), chip, fw, vid);
 		klog_msg(line);
@@ -818,23 +893,63 @@ hakios_karatep_sdhci_init(void)
 		klog_msg(line);
 	}
 
-	/* Probe card state with read-only CMD13 (RCA=1, then RCA=2 if needed) */
-	struct sdhci_diag d;
-	int c13 = emmc_send_r1_diag(13, 0x00010000u, &d);
-	snprintf(line, sizeof(line), "sdhc1: CMD13(rca=1) err=%d step=%d st=0x%08x ps=0x%08x r0=0x%08x\n",
-	    c13, d.step, d.st, d.ps, d.r0);
+	snprintf(line, sizeof(line), "sdhc1: vspec=0x%08x func2=0x%08x\n",
+	    mmio_r32(sdhc1_va, SDHCI_VENDOR_SPEC),
+	    mmio_r32(sdhc1_va, SDHCI_VENDOR_SPEC_FUNC2));
 	klog_msg(line);
-	if (c13 != 0) {
-		int c13_2 = emmc_send_r1_diag(13, 0x00020000u, &d);
-		snprintf(line, sizeof(line), "sdhc1: CMD13(rca=2) err=%d step=%d st=0x%08x ps=0x%08x r0=0x%08x\n",
-		    c13_2, d.step, d.st, d.ps, d.r0);
+
+	/* Clear stuck CMD/DATA inhibit lines safely (preserves power, clock, RCA, bus width) */
+	if (mmio_r32(sdhc1_va, SDHCI_PRESENT_STATE) & (SDHCI_CMD_INHIBIT | SDHCI_DATA_INHIBIT)) {
+		sdhci_swreset_lines(SDHCI_SWRST_CMD | SDHCI_SWRST_DATA);
+	}
+
+	/* Probe card state with read-only CMD13 (RCA=1) */
+	struct sdhci_diag d;
+	int c13 = emmc_send_r1_diag(13, 0x00010000u, SDHCI_CMD_RESP_SHORT, &d);
+	uint32_t card_state = (d.r0 >> 9) & 0xfu;
+	snprintf(line, sizeof(line), "sdhc1: C13(1) e=%d s=%d st=0x%x/0x%x ps=0x%08x r0=0x%08x cs=%u %uus\n",
+	    c13, d.step, d.st, d.st_end, d.ps, d.r0, card_state, d.us);
+	klog_msg(line);
+	if (c13 != 0 && (mmio_r32(sdhc1_va, SDHCI_PRESENT_STATE) & (SDHCI_CMD_INHIBIT | SDHCI_DATA_INHIBIT))) {
+		sdhci_swreset_lines(SDHCI_SWRST_CMD | SDHCI_SWRST_DATA);
+		snprintf(line, sizeof(line), "sdhc1: after swrst ps=0x%08x ist=0x%08x r0=0x%08x\n",
+		    mmio_r32(sdhc1_va, SDHCI_PRESENT_STATE),
+		    mmio_r32(sdhc1_va, SDHCI_INT_STATUS),
+		    mmio_r32(sdhc1_va, SDHCI_RESPONSE));
 		klog_msg(line);
+		/* Retry CMD13 after clearing inhibit */
+		c13 = emmc_send_r1_diag(13, 0x00010000u, SDHCI_CMD_RESP_SHORT, &d);
+		card_state = (d.r0 >> 9) & 0xfu;
+		snprintf(line, sizeof(line), "sdhc1: C13r e=%d s=%d st=0x%x/0x%x ps=0x%08x r0=0x%08x cs=%u %uus\n",
+		    c13, d.step, d.st, d.st_end, d.ps, d.r0, card_state, d.us);
+		klog_msg(line);
+	}
+
+	/* M7 showed eMMC responded r0=0x00000700 (cs=3 = STANDBY).
+	 * Send CMD7 (SELECT_CARD, RCA=1) to enter TRANSFER state (cs=4) before CMD17. */
+	if (card_state == 3u) {
+		int c7 = emmc_send_r1_diag(7, 0x00010000u, SDHCI_CMD_RESP_BUSY, &d);
+		snprintf(line, sizeof(line), "sdhc1: C7(1)  e=%d s=%d st=0x%x/0x%x ps=0x%08x r0=0x%08x %uus\n",
+		    c7, d.step, d.st, d.st_end, d.ps, d.r0, d.us);
+		klog_msg(line);
+		if (mmio_r32(sdhc1_va, SDHCI_PRESENT_STATE) & (SDHCI_CMD_INHIBIT | SDHCI_DATA_INHIBIT)) {
+			sdhci_swreset_lines(SDHCI_SWRST_CMD | SDHCI_SWRST_DATA);
+		}
+		int c13b = emmc_send_r1_diag(13, 0x00010000u, SDHCI_CMD_RESP_SHORT, &d);
+		card_state = (d.r0 >> 9) & 0xfu;
+		snprintf(line, sizeof(line), "sdhc1: C13b   e=%d s=%d st=0x%x/0x%x ps=0x%08x r0=0x%08x cs=%u %uus\n",
+		    c13b, d.step, d.st, d.st_end, d.ps, d.r0, card_state, d.us);
+		klog_msg(line);
+	}
+
+	if (mmio_r32(sdhc1_va, SDHCI_PRESENT_STATE) & (SDHCI_CMD_INHIBIT | SDHCI_DATA_INHIBIT)) {
+		sdhci_swreset_lines(SDHCI_SWRST_CMD | SDHCI_SWRST_DATA);
 	}
 
 	int err = emmc_read_sector_diag(1, sec, &d);
 	if (err != 0) {
-		snprintf(line, sizeof(line), "sdhc1: CMD17(1) err=%d step=%d st=0x%08x ps=0x%08x r0=0x%08x w=%u\n",
-		    err, d.step, d.st, d.ps, d.r0, d.words);
+		snprintf(line, sizeof(line), "sdhc1: C17(1) e=%d s=%d st=0x%x/0x%x ps=0x%08x r0=0x%08x w=%u %uus\n",
+		    err, d.step, d.st, d.st_end, d.ps, d.r0, d.words, d.us);
 		klog_msg(line);
 	} else if (memcmp(sec, "EFI PART", 8) != 0) {
 		snprintf(line, sizeof(line), "sdhci-msm: eMMC lba=1 sig=%02x%02x%02x%02x (not EFI PART)\n",
