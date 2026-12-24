@@ -10,7 +10,8 @@ Apple's open-source **`xnu-12377.121.6` (Darwin 26)** booting **natively on real
 | **M2 — APFS + PID 1** | ✅ Working | Real APFS root (`/dev/md0`), `devfs`, `/sbin/launchd` (PID 1), `ls /`, `cat /etc/motd`, `df`, `ps`, `id`, `memory 16` (`114–131 ms`) |
 | **M3 — 8× A53 SMP** | ✅ Working | `PSCI=0x10000`, all 8 Cortex-A53 cores **`RUNNING (RRRRRRRR)`** (`0x100..0x103`, `0x000..0x003`), `mach 5000` (`14,408 ns/msg`, ~69.4k msgs/s) |
 | **M4 — Clean Console + 8-Core Benchmarks** | ✅ Working | Zero demand-paging spam, **`threads 8`: `1342 ms → 336 ms` (4.0× speedup!)**, **`locks 4`: `800,000/800,000` (15,431 kernel waits, `108 ms`)**, **`mach 5000`: `14,480 ns/msg`**, **`memory 16`: `101 ms`** |
-| **M5 — Virtual Timer Fix (`PPI 4 = INTID 20`)** | 🚧 Active | MSM8937 routes `arm,armv8-timer` virtual timer on **`GIC_PPI 4` (`INTID 20`)**, not SBSA `INTID 27` — fixes `sleep 1`, `nanosleep`, and full preemptive scheduling! |
+| **M5 — Virtual Timer Fix (`PPI 4 = INTID 20`)** | ✅ Working | **`sleep 1` → `uptime: up 0 min 1 s`**, stock `threads 8` (`1353 ms → 338 ms`, **4.0×!**), stock `locks 4` (`800,000/800,000`, `100 ms`), **full preemptive 8× A53 scheduling!** |
+| **iOS 13.7 Stage A (local IPSW)** | ✅ Working | Real Apple `iOS 13.7 (17H35)` `/usr/lib/dyld` + `/bin/ps` + `/bin/df` execute natively via `execve` (plain `arm64`, zero PAC) and cleanly report `dyld cache load error: shared cache file open() failed` — only `dyld_shared_cache_arm64` (`1.64 GiB`) missing! |
 
 ## Key Hardware Map (`msm8937-lenovo-karatep.dts`)
 
