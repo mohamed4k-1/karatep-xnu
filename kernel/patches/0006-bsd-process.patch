@@ -1312,10 +1312,22 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	task_set_uniqueid(proc_task(p));
  
  	/*
-@@ -8767,6 +9318,11 @@ process_signature(proc_t p, struct image_params *imgp)
+@@ -8767,6 +9318,23 @@ process_signature(proc_t p, struct image_params *imgp)
  	}
  
  done:
++	if (0 == error) {
++		/* hakios: port of ios-on7xelte 0141-0143/0145/0153 (refuse mediaserverd, park missing-HW daemons) */
++		extern int hakios_exec_denied(const char *name, int pid);
++		if (hakios_exec_denied(p->p_name, proc_getpid(p)) == 1) {
++			if (signature_failure_reason != OS_REASON_NULL) {
++				os_reason_free(signature_failure_reason);
++			}
++			signature_failure_reason = os_reason_create(OS_REASON_EXEC,
++			    EXEC_EXIT_REASON_SECURITY_POLICY);
++			error = EACCES;
++		}
++	}
 +	if (error && exec_trace) {
 +		printf("exectrace: %s[%d]: process_signature failed: %d (csflags 0x%x, mac %d, cs_error %d)\n",
 +		    p->p_comm, proc_getpid(p), error, imgp->ip_csflags, imgp->ip_mac_return,

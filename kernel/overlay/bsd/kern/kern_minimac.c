@@ -30,10 +30,13 @@
 #include <sys/kpi_socket.h>
 #include <sys/priv.h>
 #include <sys/proc_internal.h>
+#include <sys/signalvar.h>
 #include <sys/ubc_internal.h>
 #include <sys/vnode_internal.h>
 #include <libkern/libkern.h>
+#include <kern/clock.h>
 #include <kern/startup.h>
+#include <kern/thread.h>
 #include <os/atomic_private.h>
 #include <kern/task.h>
 #include <mach/vm_param.h>
@@ -682,4 +685,157 @@ minimac_policy_init(void)
 {
 	mac_policy_register(&miniamfi_conf, &miniamfi_handle, NULL);
 	mac_policy_register(&minisandbox_conf, &minisandbox_handle, NULL);
+}
+
+/*
+ * Port of furkan-karapinar/ios-on7xelte patches 0141/0142/0143/0145/0153:
+ * Keep missing-hardware and heavy background daemons out of launchd's way on
+ * 2016 8x Cortex-A53 bring-up hardware.
+ *   - mediaserverd is REFUSED (EACCES), never parked: without a GPU its
+ *     Celestial -> OpenGLES prewarm crash-loops; parked, SpringBoard waits
+ *     forever, whereas EACCES lets SpringBoard move on immediately.
+ *   - Other missing-HW / background daemons are PARKED with SIGSTOP ~15 ms
+ *     after exec so launchd sees them running and stops respawning them.
+ * Boot-args:
+ *   hkdeny=-            allow all daemons (disable completely)
+ *   hkdeny=a,b,c        replace the default deny/park list
+ *   hkdenymode=refuse   return EACCES for all matched daemons instead of SIGSTOP
+ *   hkrefuse=a,b        override always-refused list (default: mediaserverd)
+ */
+static const char hk_deny_default[] =
+    "mediaserverd,audioclocksyncd,audiomxd,UARPUpdaterServiceLegacyAudio,"
+    "bluetoothd,bluetoothuserd,BlueTool,BTLEServer,"
+    "wifid,wifip2pd,wifianalyticsd,wifivelocityd,WiFiCloudAssetsClient,"
+    "CommCenter,CommCenterMobileHelper,CommCenterRootHelper,WirelessRadioManagerd,"
+    "nfcd,carkitd,"
+    "suggestd,routined,assistantd,healthd,calaccessd,coreidvd,searchpartyd,"
+    "amsaccountsd,amsengagementd,homed,remindd,pipelined,ContextService,geod,"
+    "siriknowledged,siriactionsd,corespeechd,triald,duetexpertd,"
+    "fitcored,fitnesscoachingd,findmydeviced,fmfd,fmflocatord,"
+    "familycircled,familynotificationd,ScreenTimeAgent,UsageTrackingAgent,"
+    "FamilyControlsAgent,ManagedSettingsAgent,promotedcontentd,mapspushd,navd,"
+    "watchlistd,sosd,safetyalertsd,nanoregistryd,cloudpaird,nanoprefsyncd,"
+    "itunescloudd,softwareupdated,announced,voiced,CallHistorySyncHelper,"
+    "peopled,sociallayerd,contactsdonationagent,askpermissiond,transparencyd,"
+    "awdd,rtcreportingd,aggregated,DumpPanic";
+static const char hk_refuse_default[] = "mediaserverd";
+static char hk_deny_arg[512];
+static char hk_refuse_arg[256];
+static int hk_deny_state;       /* 0 init, 1 default, 2 boot-arg, 3 off */
+static int hk_refuse_custom;
+static int hk_deny_refuse_all;
+static uint32_t hk_deny_count;
+
+#define HK_PARK_SLOTS   32
+static int hk_park_pid[HK_PARK_SLOTS];
+static int hk_park_started;
+
+static bool
+hk_name_in_csv(const char *list, const char *name)
+{
+	const char *p = list;
+	size_t nlen = strlen(name);
+
+	if (nlen == 0) {
+		return false;
+	}
+	while (*p != '\0') {
+		while (*p == ',' || *p == ' ') {
+			p++;
+		}
+		const char *s = p;
+		while (*p != '\0' && *p != ',') {
+			p++;
+		}
+		if ((size_t)(p - s) == nlen && strncmp(s, name, nlen) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void
+hk_park_thread(void *arg __unused, wait_result_t w __unused)
+{
+	for (;;) {
+		for (int i = 0; i < HK_PARK_SLOTS; i++) {
+			int slot = __atomic_exchange_n(&hk_park_pid[i], 0, __ATOMIC_ACQ_REL);
+			if (slot <= 0) {
+				continue;
+			}
+			int pid = slot & 0xffffff;
+			proc_t p = proc_find(pid);
+			if (p == PROC_NULL) {
+				int tries = (slot >> 24) + 1;
+				int zero = 0;
+				if (tries < 127) {
+					__atomic_compare_exchange_n(&hk_park_pid[i], &zero,
+					    (pid & 0xffffff) | (tries << 24), false,
+					    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+				}
+				continue;
+			}
+			hakios_tl("hkdeny: parked %s[%d] (SIGSTOP)\n", p->p_name, pid);
+			psignal(p, SIGSTOP);
+			proc_rele(p);
+		}
+		delay_for_interval(15, NSEC_PER_MSEC);
+	}
+}
+
+static void
+hk_park(int pid)
+{
+	if (!__atomic_exchange_n(&hk_park_started, 1, __ATOMIC_ACQ_REL)) {
+		thread_t thread;
+		if (kernel_thread_start(hk_park_thread, NULL, &thread) == KERN_SUCCESS) {
+			thread_deallocate(thread);
+		}
+	}
+	for (int i = 0; i < HK_PARK_SLOTS; i++) {
+		int zero = 0;
+		if (__atomic_compare_exchange_n(&hk_park_pid[i], &zero, pid, false,
+		    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+			return;
+		}
+	}
+	hakios_tl("hkdeny: park queue full for pid %d\n", pid);
+}
+
+/* 0 = allow, 1 = refuse exec (EACCES), 2 = park with SIGSTOP after exec */
+int hakios_exec_denied(const char *name, int pid);
+
+int
+hakios_exec_denied(const char *name, int pid)
+{
+	int st = __atomic_load_n(&hk_deny_state, __ATOMIC_ACQUIRE);
+
+	if (st == 0) {
+		char mode[16];
+		if (PE_parse_boot_argn("hkdeny", hk_deny_arg, sizeof(hk_deny_arg))) {
+			st = (hk_deny_arg[0] == '-' || hk_deny_arg[0] == '\0') ? 3 : 2;
+		} else {
+			st = 1;
+		}
+		hk_refuse_custom = PE_parse_boot_argn("hkrefuse", hk_refuse_arg, sizeof(hk_refuse_arg));
+		hk_deny_refuse_all = PE_parse_boot_argn("hkdenymode", mode, sizeof(mode)) &&
+		    strcmp(mode, "refuse") == 0;
+		__atomic_store_n(&hk_deny_state, st, __ATOMIC_RELEASE);
+	}
+	if (st == 3 || name == NULL || name[0] == '\0') {
+		return 0;
+	}
+	if (!hk_name_in_csv(st == 2 ? hk_deny_arg : hk_deny_default, name)) {
+		return 0;
+	}
+	if (!hk_deny_refuse_all && pid > 0 &&
+	    !hk_name_in_csv(hk_refuse_custom ? hk_refuse_arg : hk_refuse_default, name)) {
+		hk_park(pid);
+		return 2;
+	}
+	uint32_t n = __atomic_add_fetch(&hk_deny_count, 1, __ATOMIC_RELAXED);
+	if (n <= 32 || (n % 64) == 0) {
+		hakios_tl("hkdeny: refused %s[%d] (EACCES, #%u)\n", name, pid, n);
+	}
+	return 1;
 }

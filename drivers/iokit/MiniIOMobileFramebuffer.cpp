@@ -3336,7 +3336,7 @@ IOMobileFramebufferUserClient::method(uint32_t selector, IOExternalMethodArgumen
  * children of /arm-io in the device tree whose device_type is "display-subsystem".
  */
 static void
-publishDisplayNode(void)
+publishDisplayNode(uint32_t canvasWidth, uint32_t canvasHeight)
 {
 	IORegistryEntry * armio = IORegistryEntry::fromPath("/arm-io", gIODTPlane);
 	IORegistryEntry * node;
@@ -3348,7 +3348,7 @@ publishDisplayNode(void)
 		return;
 	}
 	node = OSTypeAlloc(IORegistryEntry);
-	props = OSDictionary::withCapacity(4);
+	props = OSDictionary::withCapacity(6);
 	if (node != NULL && props != NULL) {
 		data = OSData::withBytes("display-subsystem", sizeof("display-subsystem"));
 		props->setObject("device_type", data);
@@ -3359,6 +3359,15 @@ publishDisplayNode(void)
 		data = OSData::withBytes("disp0", sizeof("disp0"));
 		props->setObject("name", data);
 		OSSafeReleaseNULL(data);
+		/* Match ios-on7xelte 0184: IOMobileFramebuffer sizes CA canvas from /arm-io/disp0 canvas-width/height. */
+		if (canvasWidth != 0 && canvasHeight != 0) {
+			data = OSData::withBytes(&canvasWidth, sizeof(canvasWidth));
+			props->setObject("canvas-width", data);
+			OSSafeReleaseNULL(data);
+			data = OSData::withBytes(&canvasHeight, sizeof(canvasHeight));
+			props->setObject("canvas-height", data);
+			OSSafeReleaseNULL(data);
+		}
 		if (node->init(props)) {
 			node->setName("disp0");
 			node->attachToParent(armio, gIODTPlane);
@@ -3599,7 +3608,7 @@ MiniIOMobileFramebufferStart(IOService * provider)
 		return;
 	}
 	if (fb->start(provider)) {
-		publishDisplayNode();
+		publishDisplayNode(fb->fWidth, fb->fHeight);
 		publishAccelerator(provider);
 	} else {
 		fb->detach(provider);
