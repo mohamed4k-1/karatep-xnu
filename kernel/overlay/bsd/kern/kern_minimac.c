@@ -45,6 +45,8 @@
 #include <security/mac_policy.h>
 #include "sandbox_blastdoor.h"
 
+extern void hakios_tl(const char *format, ...) __printflike(1, 2);
+
 void minimac_policy_init(void);
 
 static int
@@ -380,8 +382,27 @@ minisandbox_check(user_addr_t arg)
 	int error;
 
 	error = copyin(arg, &args, sizeof(args));
-	if (error || args.operation != 0 || !minisandbox_blastdoor) {
+	if (error) {
 		return error;
+	}
+	if (args.operation != 0) {
+		static unsigned op_log;
+		if (op_log < 12) {
+			char op[64] = "?";
+			size_t len = 0;
+			op_log++;
+			(void)copyinstr(args.operation, op, sizeof(op), &len);
+			hakios_tl("minisandbox: check pid=%lld op=%s result_ptr=%#llx\n",
+			    (long long)args.pid, op, (unsigned long long)args.result);
+		}
+		if (args.result != 0) {
+			const uint64_t zero = 0;
+			(void)copyout(&zero, args.result, sizeof(zero));
+		}
+		return 0;
+	}
+	if (!minisandbox_blastdoor) {
+		return 0;
 	}
 	p = proc_find((int)args.pid);
 	if (p == PROC_NULL) {
@@ -517,7 +538,7 @@ minisandbox_policy_syscall(struct proc *p, int call, user_addr_t arg)
 {
 	if (call >= 0 && call < 64 && (minisandbox_seen & (1ULL << call)) == 0) {
 		minisandbox_seen |= 1ULL << call;
-		printf("minisandbox: request %d (first seen from %s[%d]): %s\n", call, p->p_comm, proc_getpid(p),
+		hakios_tl("minisandbox: request %d (first seen from %s[%d]): %s\n", call, p->p_comm, proc_getpid(p),
 		    call == SANDBOX_SYSCALL_CONTAINER_PATH || call == SANDBOX_SYSCALL_EXTENSION_ISSUE ||
 		    call == SANDBOX_SYSCALL_EXTENSION_CONSUME ? "answered" : "allowed");
 	}
@@ -637,7 +658,7 @@ minisandbox_priv_grant(kauth_cred_t cred, int priv)
 	}
 	if (seen_count < sizeof(seen) / sizeof(seen[0])) {
 		seen[seen_count++] = priv;
-		printf("minisandbox: privilege %d refused to %s[%d] (first time)\n", priv, proc->p_comm,
+		hakios_tl("minisandbox: privilege %d refused to %s[%d] (first time)\n", priv, proc->p_comm,
 		    proc_getpid(proc));
 	}
 	return EPERM;

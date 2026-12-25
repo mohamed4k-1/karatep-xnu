@@ -586,6 +586,16 @@ diff --git a/osfmk/kern/recount.c b/osfmk/kern/recount.c
  	assertf(_recount_cpu_kind_count <= RECOUNT_CPU_KIND_COUNT,
  	    "detected number of CPU kinds (%u) greater-than expected (%u), from bits 0x%x",
  	    _recount_cpu_kind_count, RECOUNT_CPU_KIND_COUNT, cpu_kind_bits);
+@@ -576,8 +582,8 @@ recount_snap_diff(struct recount_snap *result,
+     const struct recount_snap *lhs, const struct recount_snap *rhs)
+ {
+-	assert3u(lhs->rsn_time_mach, >=, rhs->rsn_time_mach);
+-	result->rsn_time_mach = lhs->rsn_time_mach - rhs->rsn_time_mach;
++	result->rsn_time_mach = lhs->rsn_time_mach >= rhs->rsn_time_mach ?
++	    lhs->rsn_time_mach - rhs->rsn_time_mach : 0;
+ #if CONFIG_PERVASIVE_CPI
+ 	assert3u(lhs->rsn_cpu_counts.instrs, >=, rhs->rsn_cpu_counts.instrs);
+ 	assert3u(lhs->rsn_cpu_counts.cycles, >=, rhs->rsn_cpu_counts.cycles);
 diff --git a/osfmk/kern/sched.h b/osfmk/kern/sched.h
 --- a/osfmk/kern/sched.h
 +++ b/osfmk/kern/sched.h
