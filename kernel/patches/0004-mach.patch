@@ -425,7 +425,7 @@ diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
 diff --git a/osfmk/kern/ipc_kobject.c b/osfmk/kern/ipc_kobject.c
 --- a/osfmk/kern/ipc_kobject.c
 +++ b/osfmk/kern/ipc_kobject.c
-@@ -576,10 +576,56 @@ ipc_kobject_server_internal(
+@@ -576,10 +576,126 @@ ipc_kobject_server_internal(
  	}
  #endif /* CONFIG_MACF */
  
@@ -475,6 +475,76 @@ diff --git a/osfmk/kern/ipc_kobject.c b/osfmk/kern/ipc_kobject.c
 +				loader_log_line(hk_line);
 +			}
 +		}
++	} else if (request_msgh_id == 3404 && !(req_hdr->msgh_bits & MACH_MSGH_BITS_COMPLEX)) {
++		/* hakios: legacy iOS 13 (Darwin 19) mach_ports_lookup (3404) expects a single
++		 * MACH_MSG_OOL_PORTS_DESCRIPTOR reply instead of Darwin 26's 3 inline port descriptors. */
++		task_t hk_task = convert_port_to_task_mig(req_hdr->msgh_remote_port);
++		kern_return_t hk_kr = KERN_INVALID_ARGUMENT;
++		ipc_port_t hk_p[TASK_PORT_REGISTER_MAX] = { IP_NULL, IP_NULL, IP_NULL };
++		if (hk_task != TASK_NULL) {
++			hk_kr = _kernelrpc_mach_ports_lookup3(hk_task, &hk_p[0], &hk_p[1], &hk_p[2]);
++			task_deallocate(hk_task);
++		}
++		if (hk_kr == KERN_SUCCESS) {
++			mach_port_array_t hk_arr = mach_port_array_alloc(TASK_PORT_REGISTER_MAX, Z_WAITOK);
++			if (hk_arr == NULL) {
++				for (uint32_t j = 0; j < TASK_PORT_REGISTER_MAX; j++) {
++					if (IP_VALID(hk_p[j])) {
++						ipc_port_release_send(hk_p[j]);
++					}
++				}
++				ipc_kobject_set_reply_error_status(reply, KERN_RESOURCE_SHORTAGE);
++			} else {
++				for (uint32_t j = 0; j < TASK_PORT_REGISTER_MAX; j++) {
++					hk_arr[j].port = hk_p[j];
++				}
++				struct hk_mpl_udata {
++					NDR_record_t NDR;
++					kern_return_t RetCode;
++					mach_msg_type_number_t init_port_setCnt;
++				};
++				mach_msg_size_t hk_rsz = (mach_msg_size_t)(sizeof(mach_msg_base_t) +
++				    sizeof(mach_msg_kdescriptor_t) + sizeof(struct hk_mpl_udata));
++				ipc_kmsg_t hk_reply = ipc_kmsg_alloc(hk_rsz, 0, 1,
++				    IPC_KMSG_ALLOC_KERNEL | IPC_KMSG_ALLOC_ZERO | IPC_KMSG_ALLOC_NOFAIL);
++				mach_msg_header_t *hk_rh = ikm_header(hk_reply);
++				struct hk_mpl_udata *hk_ud = ikm_udata(hk_reply, 1, true);
++				hk_rh->msgh_bits = MACH_MSGH_BITS_COMPLEX |
++				    MACH_MSGH_BITS_SET(MACH_MSGH_BITS_LOCAL(req_hdr->msgh_bits), 0, 0, 0);
++				hk_rh->msgh_size = hk_rsz;
++				hk_rh->msgh_remote_port = req_hdr->msgh_local_port;
++				hk_rh->msgh_local_port = MACH_PORT_NULL;
++				hk_rh->msgh_voucher_port = MACH_PORT_NULL;
++				hk_rh->msgh_id = req_hdr->msgh_id + 100;
++				mach_msg_kbase_t *hk_kb = mach_msg_header_to_kbase(hk_rh);
++				hk_kb->msgb_dsc_count = 1;
++				hk_kb->msgb_dsc_array[0].kdesc_port_array = (mach_msg_ool_ports_descriptor_t){
++					.address = hk_arr,
++					.deallocate = TRUE,
++					.copy = MACH_MSG_VIRTUAL_COPY,
++					.disposition = MACH_MSG_TYPE_PORT_SEND,
++					.type = MACH_MSG_OOL_PORTS_DESCRIPTOR,
++					.count = TASK_PORT_REGISTER_MAX,
++				};
++				hk_ud->NDR = NDR_record;
++				hk_ud->RetCode = KERN_SUCCESS;
++				hk_ud->init_port_setCnt = TASK_PORT_REGISTER_MAX;
++				ipc_kmsg_free(reply);
++				reply = hk_reply;
++				reply_hdr = hk_rh;
++				reply_data = hk_ud;
++				reply_size = hk_rsz;
++			}
++		} else {
++			ipc_kobject_set_reply_error_status(reply, hk_kr);
++		}
++		hk_handled = true;
++		{
++			char hk_line[96];
++			extern void loader_log_line(const char *);
++			snprintf(hk_line, sizeof(hk_line), "kobj: legacy mach_ports_lookup kr=0x%x\n", hk_kr);
++			loader_log_line(hk_line);
++		}
 +	}
 +
 +	if (!hk_handled) {
@@ -486,7 +556,7 @@ diff --git a/osfmk/kern/ipc_kobject.c b/osfmk/kern/ipc_kobject.c
  
  #if CONFIG_MACF
  skip_kobjcall:
-@@ -587,6 +633,12 @@ skip_kobjcall:
+@@ -587,6 +703,12 @@ skip_kobjcall:
  	counter_inc(&kernel_task->messages_received);
  
  	kern_return_t reply_status = ipc_kobject_reply_status(reply);
