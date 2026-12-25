@@ -1008,7 +1008,8 @@ shim_main(uint64_t fdt_pa, uint64_t shim_pa, uint64_t payload_pa)
 	dt_end(&w);
 
 	dt_begin(&w, "product");
-	dt_prop_u32(&w, "display-corner-radius", 0);
+	/* MobileGestalt expects 8 bytes for /product/display-corner-radius. */
+	dt_prop_u64(&w, "display-corner-radius", 0);
 	/* Keep display sRGB (matches 8-bit fb24 panel; avoids P3/10-bit surfaces per ios-topaz). */
 	dt_prop_str(&w, "artwork-display-gamut", "sRGB");
 	dt_begin(&w, "haptics");

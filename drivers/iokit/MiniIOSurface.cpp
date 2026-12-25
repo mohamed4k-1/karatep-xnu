@@ -2582,16 +2582,20 @@ IOSurfaceRootUserClient::methodCommPageAddress(IOExternalMethodArguments * args)
 	IOLockLock(gSurfaceLock);
 	if (fCommPageMap == NULL) {
 		if (gSurfaceCommPage == NULL) {
-			gSurfaceCommPage = IOBufferMemoryDescriptor::withOptions(
+			gSurfaceCommPage = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
 			    kIODirectionInOut | kIOMemoryKernelUserShared, commSize, PAGE_SIZE);
 			if (gSurfaceCommPage != NULL) {
 				bzero(gSurfaceCommPage->getBytesNoCopy(), commSize);
+			} else {
+				IOLog("MiniIOSurface: commpage alloc failed (size=%lu)\n", (unsigned long)commSize);
 			}
 		}
 		if (gSurfaceCommPage != NULL) {
 			map = gSurfaceCommPage->createMappingInTask(fTask, 0, kIOMapAnywhere | kIOMapReadOnly);
 			if (map != NULL) {
 				fCommPageMap = map;
+			} else {
+				IOLog("MiniIOSurface: commpage createMappingInTask failed\n");
 			}
 		}
 	}

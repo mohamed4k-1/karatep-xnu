@@ -3524,12 +3524,24 @@ IOAcceleratorES::setProperties(OSObject * properties)
 static void
 publishAccelerator(IOService * provider)
 {
-	IOAcceleratorES * accelerator = OSTypeAlloc(IOAcceleratorES);
 	uint32_t metal = 0;
 	bool hasMetal = PE_parse_boot_argn("metal", &metal, sizeof(metal)) && metal != 0;
 	bool hasArcturus = !hasMetal && PE_parse_boot_argn("arcturus", &metal, sizeof(metal)) && metal != 0;
+	uint32_t hkAccel = 0;
+	bool publish = hasMetal || hasArcturus ||
+	    (PE_parse_boot_argn("hkaccel", &hkAccel, sizeof(hkAccel)) && hkAccel != 0);
 
 	gAcceleratorTakesProperties = hasMetal || hasArcturus;
+	if (!publish) {
+		/*
+		 * iOS 13.7 libGFXShared.dylib crashes in CFStringGetLength(NULL) when it
+		 * finds an empty IOAcceleratorES without IOGLESBundleName (backboardd and
+		 * mediaserverd). Leave it unpublished unless hkaccel=1 / metal=1 / arcturus=1.
+		 */
+		IOLog("IOAcceleratorES: skipped (set hkaccel=1 to publish empty stub)\n");
+		return;
+	}
+	IOAcceleratorES * accelerator = OSTypeAlloc(IOAcceleratorES);
 	if (accelerator != NULL && accelerator->init() && accelerator->attach(provider)) {
 		accelerator->setName("sgx");
 		accelerator->setProperty("ArcturusEngineVersion", "2.0-arcturus");
@@ -3542,6 +3554,8 @@ publishAccelerator(IOService * provider)
 			IOLog("ArcturusEngine: %s=%u: bound ArcturusDevice via ArcturusEngine.bundle (SM7325 Adreno 642L); "
 			    "user space may remove or restore " kAcceleratorPluginNameKey " and " kAcceleratorPluginClassNameKey "\n",
 			    hasArcturus ? "arcturus" : "metal", metal);
+		} else {
+			accelerator->setProperty("IOGLESDefaultUseMetal", kOSBooleanFalse);
 		}
 		accelerator->registerService();
 	}

@@ -717,7 +717,7 @@ static const char hk_deny_default[] =
     "watchlistd,sosd,safetyalertsd,nanoregistryd,cloudpaird,nanoprefsyncd,"
     "itunescloudd,softwareupdated,announced,voiced,CallHistorySyncHelper,"
     "peopled,sociallayerd,contactsdonationagent,askpermissiond,transparencyd,"
-    "awdd,rtcreportingd,aggregated,DumpPanic";
+    "awdd,rtcreportingd,aggregated,DumpPanic,watchdogd";
 static const char hk_refuse_default[] = "mediaserverd";
 static char hk_deny_arg[512];
 static char hk_refuse_arg[256];
