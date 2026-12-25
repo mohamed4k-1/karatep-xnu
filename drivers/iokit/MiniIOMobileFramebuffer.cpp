@@ -56,6 +56,7 @@ enum {
 	kFBMethodGetID                  = 7,
 	kFBMethodGetDisplaySize         = 8,
 	kFBMethodRequestPowerChange     = 12,
+	kFBMethodIsMainDisplay          = 18,
 	kFBMethodSwapSignal             = 20,
 	kFBMethodGetDigitalOutState     = 25,
 	kFBMethodGetDotPitch            = 28,
@@ -3181,6 +3182,14 @@ IOMobileFramebufferUserClient::method(uint32_t selector, IOExternalMethodArgumen
 		return kIOReturnSuccess;
 
 	case kFBMethodGetID:
+		if (args->scalarOutputCount < 1) {
+			return kIOReturnBadArgument;
+		}
+		out[0] = 1;
+		args->scalarOutputCount = 1;
+		return kIOReturnSuccess;
+
+	case kFBMethodIsMainDisplay:                    /* out: 1 if primary display */
 		if (args->scalarOutputCount < 1) {
 			return kIOReturnBadArgument;
 		}

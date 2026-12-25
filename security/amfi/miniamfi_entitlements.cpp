@@ -54,10 +54,17 @@ public:
 	void         *xml;
 	size_t        xml_len;
 
+	virtual bool init(void) APPLE_KEXT_OVERRIDE;
 	virtual void free(void) APPLE_KEXT_OVERRIDE;
 };
 
 OSDefineMetaClassAndStructors(MiniEntitlements, OSObject);
+
+bool
+MiniEntitlements::init(void)
+{
+	return OSObject::init();
+}
 
 void
 MiniEntitlements::free(void)

@@ -700,11 +700,39 @@ poll_once(unsigned tick)
 		trouble.last_failure_us = now;
 		if (seen.bad <= 4) {
 			if (got) {
-				say("ft5x06: a report that cannot be one: status 0x%02x, %u slots, the first %02x %02x %02x %02x\n", status,
-				    slots, slots ? points[0] : 0, slots ? points[1] : 0, slots ? points[2] : 0, slots ? points[3] : 0);
+				say("ft5x06: a report that cannot be one: status 0x%02x, %u slots, int=%u, the first %02x %02x %02x %02x\n", status,
+				    slots, gpio_get(PIN_INT), slots ? points[0] : 0, slots ? points[1] : 0, slots ? points[2] : 0,
+				    slots ? points[3] : 0);
 			} else {
 				say("ft5x06: a report not read: %s\n", failed);
 			}
+			if (got && status == 0xff && seen.bad == 1) {
+				uint8_t dump[16] = { 0 }, s2 = 0xee;
+				bool dok = regs_read(0x00, dump, sizeof(dump));
+				bool s2ok = false;
+
+				if (bus_take()) {
+					i2c_gpio_start(&i2c_bus);
+					if (i2c_gpio_write(&i2c_bus, (uint8_t)(ADDRESS << 1)) &&
+					    i2c_gpio_write(&i2c_bus, FT5X06_REG_STATUS)) {
+						i2c_gpio_stop(&i2c_bus);
+						i2c_gpio_start(&i2c_bus);
+						if (i2c_gpio_write(&i2c_bus, (uint8_t)(ADDRESS << 1 | 1))) {
+							s2 = i2c_gpio_read(&i2c_bus, false);
+							s2ok = true;
+						}
+					}
+					i2c_gpio_stop(&i2c_bus);
+					bus_give_back();
+				}
+				say("ft5x06: diag 0x00..0x0f ok=%u: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x; stop-start 0x02 ok=%u val=0x%02x\n",
+				    dok, dump[0], dump[1], dump[2], dump[3], dump[4], dump[5], dump[6], dump[7],
+				    dump[8], dump[9], dump[10], dump[11], dump[12], dump[13], dump[14], dump[15], s2ok, s2);
+			}
+		}
+		if (got && status == 0xff && !pending && !down) {
+			/* Idle FT5x46 can return 0xff when INT is high; keep polling instead of reset-looping. */
+			return true;
 		}
 		if (down && now - trouble.last_good_us >= LIFT_US) {
 			say("ft5x06: nothing believable for %u ms with a finger down: lifted\n",
