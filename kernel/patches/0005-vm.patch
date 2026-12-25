@@ -247,6 +247,33 @@ diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
  		break;
  	}
  
+@@ -2769,11 +2777,24 @@ pmap_startup(
+ 
+ 		++vm_pages_count;
+ 		vm_page_init(vm_page_get(i), phys_page);
+-		if (fillval) {
++		/* hakios: keep reserved ramoops pages contiguous in vm_pages[], marked retired */
++		bool hk_reserved = false;
++#if defined(__arm64__)
++		{
++			extern pmap_paddr_t hakios_reserve_lo, hakios_reserve_hi;
++			pmap_paddr_t hk_pa = (pmap_paddr_t)phys_page << PAGE_SHIFT;
++			hk_reserved = (hakios_reserve_lo < hakios_reserve_hi &&
++			    hk_pa >= hakios_reserve_lo && hk_pa < hakios_reserve_hi);
++			if (hk_reserved) {
++				vm_page_get(i)->vmp_error = true;
++			}
++		}
++#endif
++		if (fillval && !hk_reserved) {
+ 			fillPage(phys_page, fillval);
+ 		}
+-		if (vm_himemory_mode) {
++		if (vm_himemory_mode && !hk_reserved) {
+ 			vm_page_release_startup(vm_page_get(i));
+ 		}
+ 	}
+ 
 diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
 --- a/osfmk/vm/vm_shared_region.c
 +++ b/osfmk/vm/vm_shared_region.c
