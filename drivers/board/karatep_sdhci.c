@@ -1100,6 +1100,11 @@ i2c_probe_addr(uint8_t addr7)
 static void
 probe_ft5x06_readonly(void)
 {
+	int32_t ts = 0;
+	if (PE_parse_boot_argn("touchscreen", &ts, sizeof(ts)) && ts != 0) {
+		/* drivers/board/ft5x06.c owns blsp1_i2c3 (0x38) and GPIOs 10/11/64/65. */
+		return;
+	}
 	char line[160];
 	uint32_t old_sda = mmio_r32(tlmm_va, TLMM_CFG(PIN_I2C3_SDA));
 	uint32_t old_scl = mmio_r32(tlmm_va, TLMM_CFG(PIN_I2C3_SCL));

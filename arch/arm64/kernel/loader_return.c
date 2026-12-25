@@ -338,6 +338,7 @@ loader_log_line(const char *line)
  */
 static volatile uint8_t *fb24_base;
 static uint32_t fb24_width, fb24_height, fb24_stride;
+static bool fb24_handed_over;
 static uint32_t fb24_cols, fb24_rows, fb24_col, fb24_row;
 static const uint32_t fb24_scale = 2;      /* 12x16 cells -> 90x120 on 1080x1920 */
 static const uint32_t fb24_top_row = 11;   /* leave rows 0..10 for the boot shim banner */
@@ -492,7 +493,7 @@ fb24_draw_char(uint32_t col, uint32_t row, char c)
 static void
 hakios_fb24_putc(char c)
 {
-	if (fb24_base == NULL) {
+	if (fb24_base == NULL || fb24_handed_over) {
 		return;
 	}
 	if (c == '\n') {
@@ -521,6 +522,28 @@ hakios_fb24_putc(char c)
 }
 
 void hakios_fb24_init_from_dt(void);
+bool hakios_fb24_info(uint64_t *base, uint32_t *width, uint32_t *height, uint32_t *stride);
+void hakios_fb24_handover(void);
+
+bool
+hakios_fb24_info(uint64_t *base, uint32_t *width, uint32_t *height, uint32_t *stride)
+{
+	if (fb24_base == NULL || fb24_width == 0 || fb24_height == 0 || fb24_stride == 0) {
+		return false;
+	}
+	*base = (uint64_t)(uintptr_t)fb24_base;
+	*width = fb24_width;
+	*height = fb24_height;
+	*stride = fb24_stride;
+	return true;
+}
+
+void
+hakios_fb24_handover(void)
+{
+	fb24_handed_over = true;
+}
+
 void
 hakios_fb24_init_from_dt(void)
 {

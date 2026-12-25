@@ -5,7 +5,18 @@
 	name = "karatep";
 	description = "Lenovo K6 Note (MSM8937)";
 	soc = "msm8937";
-	features = <>;
+	features = "touch-ft5x06";
+
+	// FocalTech FT5306/FT54xx touch controller (verified chip=0x54 fw=0x16 vid=0x01 at 0x38, zero PMIC needed).
+	touch-i2c {
+		sda = <10>;
+		scl = <11>;
+		interrupt = <65>;
+		reset = <64>;
+		address = <0x38>;
+		contacts = <10>;
+		coordinates = <1080 1920>;
+	};
 
 	// No backlight/panel control in XNU yet; simplefb r8g8b8 console is driven by lk2nd_shim + hakios_fb24.
 	backlight {

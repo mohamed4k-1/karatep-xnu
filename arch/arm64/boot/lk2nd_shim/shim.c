@@ -1006,7 +1006,7 @@ shim_main(uint64_t fdt_pa, uint64_t shim_pa, uint64_t payload_pa)
 	ba->deviceTreeP = dt_pa - slide;
 	ba->deviceTreeLength = dt_len;
 	if (rd_size != 0) {
-		static const char cmdline_rd[] = "debug=0x8 cpus=8 rd=md0 -v tb24=0 sdhci_msm=1";
+		static const char cmdline_rd[] = "debug=0x8 cpus=8 rd=md0 -v tb24=0 sdhci_msm=1 touchscreen=1";
 		s_memcpy(ba->commandLine, cmdline_rd, sizeof(cmdline_rd));
 	} else {
 		static const char cmdline_no_rd[] = "debug=0x8 cpus=8 -v tb24=0 sdhci_msm=1";

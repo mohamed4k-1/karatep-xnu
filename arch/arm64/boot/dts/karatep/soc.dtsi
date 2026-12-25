@@ -15,4 +15,8 @@
 		core-shift = <0>;
 		psci = "smc";
 	};
+
+	pins {
+		tlmm = <0x01000000>;
+	};
 };

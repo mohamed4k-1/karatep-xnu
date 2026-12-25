@@ -439,6 +439,8 @@ extern "C" uint64_t loader_recording[3];        /* { physical address, bytes, ke
 extern "C" bool hakios_backlight_soft(void);
 extern "C" uint32_t hakios_backlight_dim(void);
 extern "C" void hakios_backlight_set_redraw(void (*redraw)(void));
+extern "C" bool hakios_fb24_info(uint64_t *base, uint32_t *width, uint32_t *height, uint32_t *stride);
+extern "C" void hakios_fb24_handover(void);
 
 static inline uint32_t
 dimPixel(uint32_t pixel, uint32_t dim)
@@ -881,15 +883,24 @@ IOMobileFramebuffer::start(IOService * provider)
 	if (!IOService::start(provider)) {
 		return false;
 	}
-	if (vinfo.v_baseaddr == 0 || vinfo.v_width == 0 || vinfo.v_height == 0 ||
-	    (vinfo.v_depth != 32 && vinfo.v_depth != 24)) {
-		IOLog("MiniIOMobileFramebuffer: no usable boot framebuffer (%ux%u, depth %u)\n", vinfo.v_width, vinfo.v_height,
-		    vinfo.v_depth);
+	uint64_t fbBase = vinfo.v_baseaddr;
+	uint32_t fbWidth = vinfo.v_width, fbHeight = vinfo.v_height;
+	uint32_t fbRowBytes = vinfo.v_rowbytes, fbDepth = vinfo.v_depth;
+
+	if (fbBase == 0) {
+		if (hakios_fb24_info(&fbBase, &fbWidth, &fbHeight, &fbRowBytes)) {
+			fbDepth = 24;
+		}
+	}
+	if (fbBase == 0 || fbWidth == 0 || fbHeight == 0 ||
+	    (fbDepth != 32 && fbDepth != 24)) {
+		IOLog("MiniIOMobileFramebuffer: no usable boot framebuffer (%ux%u, depth %u)\n", fbWidth, fbHeight,
+		    fbDepth);
 		return false;
 	}
-	fPanel24 = (vinfo.v_depth == 24);
-	fPanelBase = (uint8_t *) vinfo.v_baseaddr;
-	fPanelRowBytes = vinfo.v_rowbytes;
+	fPanel24 = (fbDepth == 24);
+	fPanelBase = (uint8_t *) fbBase;
+	fPanelRowBytes = fbRowBytes;
 	fLock = IOLockAlloc();
 	fFlipLock = IOLockAlloc();
 	fSwapLock = IOLockAlloc();
@@ -913,10 +924,10 @@ IOMobileFramebuffer::start(IOService * provider)
 		thread_set_thread_name(thread, "frames to the panel: a helper");
 		thread_deallocate(thread);
 	}
-	fBase = (uint8_t *) vinfo.v_baseaddr;
-	fPanelWidth = vinfo.v_width;
-	fPanelHeight = vinfo.v_height;
-	fRowBytes = fPanel24 ? (vinfo.v_width * 4) : vinfo.v_rowbytes;
+	fBase = (uint8_t *) fbBase;
+	fPanelWidth = fbWidth;
+	fPanelHeight = fbHeight;
+	fRowBytes = fPanel24 ? (fbWidth * 4) : fbRowBytes;
 	uint32_t width = kFBDefaultWidth, height = kFBDefaultHeight, ownScale = kFBDefaultScale;
 	{
 		IORegistryEntry * chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
@@ -1941,6 +1952,7 @@ IOMobileFramebuffer::copyPanelRows(uint32_t y0, uint32_t y1) const
 		    (size_t) (y1 - y0) * fRowBytes);
 		return;
 	}
+	hakios_fb24_handover();
 	uint32_t dim = hakios_backlight_dim();
 
 	for (uint32_t y = y0; y < y1; y++) {
