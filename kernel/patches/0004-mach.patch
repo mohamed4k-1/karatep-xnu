@@ -422,6 +422,83 @@ diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
  
  	exception_info_t info = {
  		/*
+diff --git a/osfmk/kern/ipc_kobject.c b/osfmk/kern/ipc_kobject.c
+--- a/osfmk/kern/ipc_kobject.c
++++ b/osfmk/kern/ipc_kobject.c
+@@ -576,10 +576,56 @@ ipc_kobject_server_internal(
+ 	}
+ #endif /* CONFIG_MACF */
+ 
+-	__BeforeKobjectServerTrace(idx);
+-	/* See contract in header doc for ipc_kobject_reply_status() */
+-	(*ptr->kroutine)(req_hdr, req_data, req_trailer, reply_hdr, reply_data);
+-	__AfterKobjectServerTrace(idx);
++	/* hakios: legacy iOS 13 (Darwin 19) mach_ports_register (3403) sends a single OOL ports array
++	 * descriptor instead of Darwin 26's 3 inline port descriptors (_kernelrpc_mach_ports_register3). */
++	bool hk_handled = false;
++	if (request_msgh_id == 3403 && (req_hdr->msgh_bits & MACH_MSGH_BITS_COMPLEX)) {
++		mach_msg_kbase_t *kbase = mach_msg_header_to_kbase(req_hdr);
++		if (kbase->msgb_dsc_count == 1 &&
++		    kbase->msgb_dsc_array[0].kdesc_port_array.type == MACH_MSG_OOL_PORTS_DESCRIPTOR) {
++			mach_msg_ool_ports_descriptor_t *dsc = &kbase->msgb_dsc_array[0].kdesc_port_array;
++			uint32_t cnt = dsc->count;
++			kern_return_t hk_kr = KERN_INVALID_ARGUMENT;
++			if (cnt <= TASK_PORT_REGISTER_MAX) {
++				task_t hk_task = convert_port_to_task_mig(req_hdr->msgh_remote_port);
++				if (hk_task != TASK_NULL) {
++					ipc_port_t hk_p[TASK_PORT_REGISTER_MAX] = { IP_NULL, IP_NULL, IP_NULL };
++					mach_port_array_t arr = dsc->address;
++					for (uint32_t j = 0; j < cnt; j++) {
++						if (IP_VALID(arr[j].port)) {
++							hk_p[j] = ipc_port_copy_send_any(arr[j].port);
++						}
++					}
++					hk_kr = _kernelrpc_mach_ports_register3(hk_task, hk_p[0], hk_p[1], hk_p[2]);
++					task_deallocate(hk_task);
++					if (hk_kr == KERN_SUCCESS) {
++						ipc_kmsg_clean_descriptors(kbase->msgb_dsc_array, 1);
++					} else {
++						for (uint32_t j = 0; j < cnt; j++) {
++							if (IP_VALID(hk_p[j])) {
++								ipc_port_release_send(hk_p[j]);
++							}
++						}
++					}
++				}
++			}
++			ipc_kobject_set_reply_error_status(reply, hk_kr);
++			hk_handled = true;
++			{
++				char hk_line[96];
++				extern void loader_log_line(const char *);
++				snprintf(hk_line, sizeof(hk_line), "kobj: legacy mach_ports_register cnt=%u kr=0x%x\n", cnt, hk_kr);
++				loader_log_line(hk_line);
++			}
++		}
++	}
++
++	if (!hk_handled) {
++		__BeforeKobjectServerTrace(idx);
++		/* See contract in header doc for ipc_kobject_reply_status() */
++		(*ptr->kroutine)(req_hdr, req_data, req_trailer, reply_hdr, reply_data);
++		__AfterKobjectServerTrace(idx);
++	}
+ 
+ #if CONFIG_MACF
+ skip_kobjcall:
+@@ -587,6 +633,12 @@ ipc_kobject_server_internal(
+ 	counter_inc(&kernel_task->messages_received);
+ 
+ 	kern_return_t reply_status = ipc_kobject_reply_status(reply);
++	if (reply_status != KERN_SUCCESS && curproc != NULL && proc_pid(curproc) == 1) {
++		char hk_line[96];
++		extern void loader_log_line(const char *);
++		snprintf(hk_line, sizeof(hk_line), "kobj: pid1 id=%d kr=0x%x\n", request_msgh_id, reply_status);
++		loader_log_line(hk_line);
++	}
+ 
+ 	if (reply_status == MIG_NO_REPLY) {
+ 		/*
 diff --git a/osfmk/kern/recount.c b/osfmk/kern/recount.c
 --- a/osfmk/kern/recount.c
 +++ b/osfmk/kern/recount.c
