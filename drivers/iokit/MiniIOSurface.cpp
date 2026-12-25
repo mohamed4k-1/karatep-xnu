@@ -110,6 +110,7 @@ enum {
 #define FOURCC(a, b, c, d) ((uint32_t)(a) << 24 | (uint32_t)(b) << 16 | (uint32_t)(c) << 8 | (uint32_t)(d))
 
 static IOLock *         gSurfaceLock;
+static IOBufferMemoryDescriptor * gSurfaceCommPage;     /* shared zeroed page for kSurfaceMethodCommPageAddress */
 /*
  * The keys CoreVideo bridges between a pixel buffer's attachments and its surface's values (colour primaries, transfer
  * function and the like), as IOSurfaceSetCoreVideoBridgedKeys (selector 54) names them, once per process that uses
@@ -1352,6 +1353,7 @@ class IOSurfaceRootUserClient : public IOUserClient
 		mach_port_t             port;
 	}                               fListeners[16];
 	OSArray *                       fEventMaps;     /* the event pages mapped into the task */
+	IOMemoryMap *                   fCommPageMap;   /* global commpage mapped read-only into the task */
 
 	struct minisurf_client_ref * findRef(uint32_t sid, bool detached);
 	struct minisurf_client_ref * addRef(MiniIOSurface * surface);
@@ -1390,6 +1392,7 @@ class IOSurfaceRootUserClient : public IOUserClient
 	IOReturn methodEventNotify(IOExternalMethodArguments * args);
 	IOReturn methodEventAddListener(IOExternalMethodArguments * args);
 	IOReturn methodEventRemoveListener(IOExternalMethodArguments * args);
+	IOReturn methodCommPageAddress(IOExternalMethodArguments * args);
 	void forgetEventWaits(void);
 	static void eventTell(MiniSharedEvent * event, uint64_t value);
 	IOReturn lockCommon(uint32_t sid, uint32_t options, user_addr_t seedOut, bool locking);
@@ -1466,6 +1469,7 @@ IOSurfaceRootUserClient::clientClose(void)
 	while (fRefCount != 0) {
 		dropRef(&fRefs[fRefCount - 1]);
 	}
+	OSSafeReleaseNULL(fCommPageMap);
 	IOLockUnlock(gSurfaceLock);
 	if (!isInactive()) {
 		terminate();
@@ -1488,6 +1492,7 @@ IOSurfaceRootUserClient::free(void)
 		fRefs = NULL;
 	}
 	forgetEventWaits();
+	OSSafeReleaseNULL(fCommPageMap);
 	OSSafeReleaseNULL(fEventMaps);
 	if (fTask != NULL) {
 		task_deallocate(fTask);
@@ -2373,7 +2378,7 @@ IOSurfaceRootUserClient::method(uint32_t selector, IOExternalMethodArguments * a
 	IOReturn ret;
 	static uint32_t hk_calls;
 
-	if (hk_calls < 40) {
+	if (hk_calls < 100) {
 		char procname[32] = "?";
 		hk_calls++;
 		proc_selfname(procname, sizeof(procname));
@@ -2385,6 +2390,8 @@ IOSurfaceRootUserClient::method(uint32_t selector, IOExternalMethodArguments * a
 	switch (selector) {
 	case kSurfaceMethodInit:
 		return methodInit(args);
+	case kSurfaceMethodCommPageAddress:
+		return methodCommPageAddress(args);
 	case kSurfaceMethodCreate:
 		return methodCreate(args);
 	case kSurfaceMethodLookup:
@@ -2495,6 +2502,7 @@ IOSurfaceRootUserClient::method(uint32_t selector, IOExternalMethodArguments * a
 
 	case kSurfaceMethodSetOwnership:
 	case kSurfaceMethodSetOwnershipIdentity:
+	case kSurfaceMethodSetTiled:
 	case kSurfaceMethodSetTimestamp:
 	case kSurfaceMethodSetIndexedTimestamp:
 	case kSurfaceMethodDetachModeCode:
@@ -2560,6 +2568,41 @@ IOSurfaceRootUserClient::mapEvent(MiniSharedEvent * event, uint64_t * address)
 	*address = map->getAddress();
 	map->release();
 	return fEventMaps != NULL ? kIOReturnSuccess : kIOReturnNoMemory;
+}
+
+IOReturn
+IOSurfaceRootUserClient::methodCommPageAddress(IOExternalMethodArguments * args)
+{
+	const size_t commSize = MAX((size_t) PAGE_SIZE, (size_t) 16384);
+	IOMemoryMap * map;
+
+	if (args->scalarOutputCount < 1) {
+		return kIOReturnBadArgument;
+	}
+	IOLockLock(gSurfaceLock);
+	if (fCommPageMap == NULL) {
+		if (gSurfaceCommPage == NULL) {
+			gSurfaceCommPage = IOBufferMemoryDescriptor::withOptions(
+			    kIODirectionInOut | kIOMemoryKernelUserShared, commSize, PAGE_SIZE);
+			if (gSurfaceCommPage != NULL) {
+				bzero(gSurfaceCommPage->getBytesNoCopy(), commSize);
+			}
+		}
+		if (gSurfaceCommPage != NULL) {
+			map = gSurfaceCommPage->createMappingInTask(fTask, 0, kIOMapAnywhere | kIOMapReadOnly);
+			if (map != NULL) {
+				fCommPageMap = map;
+			}
+		}
+	}
+	if (fCommPageMap != NULL) {
+		args->scalarOutput[0] = fCommPageMap->getAddress();
+		args->scalarOutputCount = 1;
+		IOLockUnlock(gSurfaceLock);
+		return kIOReturnSuccess;
+	}
+	IOLockUnlock(gSurfaceLock);
+	return kIOReturnNoMemory;
 }
 
 IOReturn

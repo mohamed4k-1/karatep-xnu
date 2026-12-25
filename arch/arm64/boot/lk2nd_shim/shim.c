@@ -976,10 +976,11 @@ shim_main(uint64_t fdt_pa, uint64_t shim_pa, uint64_t payload_pa)
 	dt_prop_u32(&w, "board-id", 0x06);
 	dt_prop(&w, "software-behavior", zero16, sizeof(zero16));
 	dt_prop_str(&w, "firmware-version", "hakios-lk2nd-karatep");
-	dt_prop_u32(&w, "certificate-production-status", 1);
+	dt_prop_u32(&w, "certificate-production-status", 0);
 	dt_prop_u32(&w, "certificate-security-mode", 1);
-	dt_prop_u32(&w, "effective-production-status-ap", 1);
+	dt_prop_u32(&w, "effective-production-status-ap", 0);
 	dt_prop_u32(&w, "effective-security-mode-ap", 1);
+	dt_prop_u32(&w, "effective-security-mode-sep", 1);
 	dt_prop_u32(&w, "secure-boot", 1);
 	dt_prop_str(&w, "crypto-hash-method", "sha2-384");
 	dt_prop_u32(&w, "security-domain", 1);
@@ -1007,6 +1008,7 @@ shim_main(uint64_t fdt_pa, uint64_t shim_pa, uint64_t payload_pa)
 	dt_end(&w);
 
 	dt_begin(&w, "product");
+	dt_prop_u32(&w, "display-corner-radius", 0);
 	dt_begin(&w, "haptics");
 	dt_end(&w);
 	dt_end(&w);
@@ -1060,6 +1062,7 @@ shim_main(uint64_t fdt_pa, uint64_t shim_pa, uint64_t payload_pa)
 
 	dt_begin(&w, "arm-io");
 	dt_prop_str(&w, "device_type", "karatep");
+	dt_prop_str(&w, "soc-generation", "H10");
 	dt_prop(&w, "ranges", ranges, sizeof(ranges));
 	dt_prop_u32(&w, "#address-cells", 2);
 	dt_prop_u32(&w, "#size-cells", 2);

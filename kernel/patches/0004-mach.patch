@@ -616,7 +616,29 @@ diff --git a/osfmk/kern/sched.h b/osfmk/kern/sched.h
 diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
 --- a/osfmk/kern/sched_prim.c
 +++ b/osfmk/kern/sched_prim.c
-@@ -2109,6 +2109,7 @@ sched_vm_group_maintenance(void)
+@@ -809,8 +809,19 @@ check_monotonic_time(uint64_t ctime)
+ 	uint64_t last_dispatch = processor->last_dispatch;
+ 
+ 	if (last_dispatch > ctime) {
+-		panic("Non-monotonic time: last_dispatch at 0x%llx, ctime 0x%llx",
+-		    last_dispatch, ctime);
++		/* hakios: MSM8937 CNTVCT/approx time can briefly read 0; log instead of panicking. */
++		static uint32_t hk_nonmono;
++		if (hk_nonmono < 8) {
++			extern void loader_log_line(const char *line);
++			char hk_line[128];
++			hk_nonmono++;
++			snprintf(hk_line, sizeof(hk_line),
++			    "hakios: non-monotonic time cpu=%d last=0x%llx ctime=0x%llx\n",
++			    processor->cpu_id, (unsigned long long)last_dispatch,
++			    (unsigned long long)ctime);
++			loader_log_line(hk_line);
++		}
++		return;
+ 	}
+ }
+ 
+@@ -2109,6 +2120,7 @@ sched_vm_group_maintenance(void)
  #define SCHED_AVOID_CPU0 0
  #endif
  
@@ -624,7 +646,7 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  int sched_avoid_cpu0 = SCHED_AVOID_CPU0;
  int sched_backup_cpu_timeout_count = 5; /* The maximum number of 10us delays to wait before using a backup cpu */
  int sched_rt_n_backup_processors = SCHED_DEFAULT_BACKUP_PROCESSORS;
-@@ -2150,6 +2151,7 @@ bool
+@@ -2150,6 +2162,7 @@ bool
  sched_SMT_balance(processor_t cprocessor, processor_set_t cpset)
  {
  	processor_t ast_processor = NULL;
@@ -632,7 +654,7 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  
  #if (DEVELOPMENT || DEBUG)
  	if (__improbable(sched_smt_balance == 0)) {
-@@ -2158,7 +2160,39 @@ sched_SMT_balance(processor_t cprocessor, processor_set_t cpset)
+@@ -2158,7 +2171,39 @@ sched_SMT_balance(processor_t cprocessor, processor_set_t cpset)
  #endif
  
  	assert(cprocessor == current_processor());
@@ -673,7 +695,7 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  		goto smt_balance_exit;
  	}
  
-@@ -2173,7 +2207,6 @@ sched_SMT_balance(processor_t cprocessor, processor_set_t cpset)
+@@ -2173,7 +2218,6 @@ sched_SMT_balance(processor_t cprocessor, processor_set_t cpset)
  
  	processor_t sprocessor;
  
@@ -681,7 +703,7 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  	uint64_t running_secondary_map = (cpset->cpu_state_map[PROCESSOR_RUNNING] &
  	    ~cpset->primary_map);
  	for (int cpuid = lsb_first(running_secondary_map); cpuid >= 0; cpuid = lsb_next(running_secondary_map, cpuid)) {
-@@ -2578,6 +2611,10 @@ thread_select(thread_t          thread,
+@@ -2578,6 +2622,10 @@ thread_select(thread_t          thread,
  
  #if CONFIG_SCHED_SMT
  		bool needs_smt_rebalance = !is_yielding && thread->sched_pri < BASEPRI_RTQUEUES && processor->processor_primary != processor;
@@ -692,7 +714,7 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  #endif /* CONFIG_SCHED_SMT */
  
  		bool affinity_mismatch   = thread->affinity_set != AFFINITY_SET_NULL && thread->affinity_set->aset_pset != pset;
-@@ -2727,7 +2764,7 @@ pick_new_rt_thread:
+@@ -2727,7 +2775,7 @@ pick_new_rt_thread:
  				clear_pending_AST_bits(pset, processor, select_outcome);
  
  #if CONFIG_SCHED_SMT
@@ -701,7 +723,7 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  					processor_t sprocessor = processor->processor_secondary;
  					if ((sprocessor->state == PROCESSOR_RUNNING) || (sprocessor->state == PROCESSOR_DISPATCHING)) {
  						ipi_type = sched_ipi_action(sprocessor, NULL, SCHED_IPI_EVENT_SMT_REBAL);
-@@ -2800,7 +2837,8 @@ send_followup_ipi_before_idle:
+@@ -2800,7 +2848,8 @@ send_followup_ipi_before_idle:
  			}
  
  #if CONFIG_SCHED_SMT
