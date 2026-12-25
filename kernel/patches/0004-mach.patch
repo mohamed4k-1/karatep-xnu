@@ -206,7 +206,7 @@ diff --git a/osfmk/ipc/ipc_policy.c b/osfmk/ipc/ipc_policy.c
  	mach_exception_code_t code = 0;
  	EXC_GUARD_ENCODE_TYPE(code, GUARD_TYPE_MACH_PORT);
  	EXC_GUARD_ENCODE_FLAVOR(code, reason);
-@@ -2031,6 +2060,28 @@ ipc_sec_policy_configs_validate(void)
+@@ -2031,10 +2060,42 @@ ipc_sec_policy_configs_validate(void)
  STARTUP(TUNABLES, STARTUP_RANK_LAST, ipc_sec_policy_configs_validate);
  #endif /* DEVELOPMENT || DEBUG */
  
@@ -215,6 +215,10 @@ diff --git a/osfmk/ipc/ipc_policy.c b/osfmk/ipc/ipc_policy.c
 + * Darwin user space (one that predates them, e.g. Darwin 16's launchd and its OOL port arrays) can be run
 + * on this kernel to test the platform. Off by default; the Darwin 26 user space does not need it.
 + */
++static ipc_sec_policy_config_t hk_disabled_policy = {
++	.enforcement_mode = IPC_SEC_POLICY_MODE_DISABLED,
++};
++
 +__startup_func
 +static void
 +hakios_ipc_legacy(void)
@@ -235,6 +239,16 @@ diff --git a/osfmk/ipc/ipc_policy.c b/osfmk/ipc/ipc_policy.c
  ipc_sec_policy_config_t*
  ipc_sec_policy_config_get(ipc_sec_policy_t p)
  {
+ 	/* If this fails it indicates a programming error. */
+ 	assert3u(p, <, IPC_SEC_POLICY_UNKNOWN);
++#if DEVELOPMENT || DEBUG
++	if (allow_legacy_mach_msg &&
++	    ipc_sec_policy_array[p].enforcement_mode == IPC_SEC_POLICY_MODE_ENFORCEMENT) {
++		return &hk_disabled_policy;
++	}
++#endif /* DEVELOPMENT || DEBUG */
+ 	return &ipc_sec_policy_array[p];
+ }
 diff --git a/osfmk/ipc/ipc_policy.h b/osfmk/ipc/ipc_policy.h
 --- a/osfmk/ipc/ipc_policy.h
 +++ b/osfmk/ipc/ipc_policy.h

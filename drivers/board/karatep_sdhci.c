@@ -654,8 +654,25 @@ emmc_strategy_range(struct buf *bp, bool ready, uint64_t base_lba, uint64_t max_
 	}
 	lck_mtx_lock(&emmc_lock);
 	for (uint32_t i = 0; i < count / SECTOR_SIZE; i++) {
-		err = emmc_read_sector_locked((uint32_t)(base_lba + lba + i), (uint8_t *)addr + i * SECTOR_SIZE);
+		uint32_t sec = (uint32_t)(base_lba + lba + i);
+		struct sdhci_diag d;
+		for (int retry = 0; retry < 3; retry++) {
+			err = emmc_read_sector_diag(sec, (uint8_t *)addr + i * SECTOR_SIZE, &d);
+			if (err == 0) {
+				break;
+			}
+			sdhci_swreset_lines(SDHCI_SWRST_CMD | SDHCI_SWRST_DATA);
+		}
 		if (err != 0) {
+			static int emmc_err_logs;
+			if (emmc_err_logs < 8) {
+				char line[96];
+				emmc_err_logs++;
+				snprintf(line, sizeof(line),
+				    "emmc_err: lba=%u e=%d step=%u ps=0x%x st=0x%x\n",
+				    sec, err, d.step, d.ps, d.st);
+				loader_log_line(line);
+			}
 			break;
 		}
 	}
