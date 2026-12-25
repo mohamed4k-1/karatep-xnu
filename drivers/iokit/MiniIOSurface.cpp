@@ -1644,6 +1644,45 @@ IOSurfaceRootUserClient::returnSurface26(struct minisurf_client_ref * ref, bool 
 	return kIOReturnSuccess;
 }
 
+#define MINISURF_RESULT13_HEADER 0x50
+#define MINISURF_PLANE13_SIZE    0x6c
+#define MINISURF_RESULT13_MAX    (MINISURF_RESULT13_HEADER + 32 * MINISURF_PLANE13_SIZE)
+static_assert(MINISURF_RESULT13_MAX == 0xdd0, "Darwin 19 (iOS 13.7) result size");
+
+/*
+ * iOS 13.7 (Darwin 19) IOSurface.framework reserves 0xdd0 (3536) bytes for the
+ * reply: the first 0x50 bytes of struct minisurf_result (offsets 0x00..0x4f match
+ * Darwin 16.5 byte-for-byte, including planeCount at 0x38), followed by up to 32
+ * planes of 0x6c bytes each. Previously 0xdd0 matched >= MINISURF_RESULT26_MAX
+ * (0xc68), so returnSurface26() wrote bytesPerRow (5120) at offset 0x38, making
+ * IOSurface.framework copy 5120 planes off the stack (SIGBUS in backboardd).
+ */
+static IOReturn
+returnSurface13(struct minisurf_client_ref * ref, bool known, IOExternalMethodArguments * args)
+{
+	MiniIOSurface * s = ref->surface;
+	uint32_t planes = s->info.planeCount ? s->info.planeCount : 1;
+	uint32_t size = MINISURF_RESULT13_HEADER + planes * MINISURF_PLANE13_SIZE;
+	uint8_t * r = (uint8_t *) args->structureOutput;
+	mach_vm_address_t address = ref->map->getAddress();
+
+	if (planes > MINISURF_MAX_PLANES || r == NULL || args->structureOutputSize < size) {
+		return kIOReturnBadArgument;
+	}
+	bzero(r, size);
+	memcpy(r, &s->info, MINISURF_RESULT13_HEADER);
+	put64(r, 0x00, known ? ~0ULL : s->client == NULL ? address + PAGE_SIZE :
+	    ref->pixelMap != NULL ? ref->pixelMap->getAddress() : s->clientAddress);
+	put64(r, 0x08, address);
+	put64(r, 0x10, address + MINISURF_AUX_OFFSET);
+	for (uint32_t k = 0; k < planes; k++) {
+		memcpy(r + MINISURF_RESULT13_HEADER + k * MINISURF_PLANE13_SIZE,
+		    &s->planes[k], MINISURF_PLANE13_SIZE);
+	}
+	args->structureOutputSize = size;
+	return kIOReturnSuccess;
+}
+
 /* Describe the surface to the client. known: it has the surface already, do not build a second view. */
 IOReturn
 IOSurfaceRootUserClient::returnSurface(struct minisurf_client_ref * ref, bool known, IOExternalMethodArguments * args)
@@ -1655,6 +1694,9 @@ IOSurfaceRootUserClient::returnSurface(struct minisurf_client_ref * ref, bool kn
 
 	if (r == NULL || args->structureOutputSize < size) {
 		return kIOReturnBadArgument;
+	}
+	if (args->structureOutputSize == MINISURF_RESULT13_MAX) {
+		return returnSurface13(ref, known, args);
 	}
 	if (args->structureOutputSize >= MINISURF_RESULT26_MAX) {
 		return returnSurface26(ref, known, args);
