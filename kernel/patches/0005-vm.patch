@@ -247,7 +247,7 @@ diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
  		break;
  	}
  
-@@ -2769,11 +2777,24 @@ pmap_startup(
+@@ -2769,10 +2777,23 @@ pmap_startup(
  
  		++vm_pages_count;
  		vm_page_init(vm_page_get(i), phys_page);
@@ -273,7 +273,6 @@ diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
  			vm_page_release_startup(vm_page_get(i));
  		}
  	}
- 
 diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
 --- a/osfmk/vm/vm_shared_region.c
 +++ b/osfmk/vm/vm_shared_region.c

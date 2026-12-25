@@ -355,7 +355,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  static bool alloc_asid(pmap_t pmap);
  static void free_asid(pmap_t pmap);
  static void flush_mmu_tlb_region_asid_async(vm_offset_t va, size_t length, pmap_t pmap, bool last_level_only, bool strong);
-@@ -2719,10 +2730,27 @@ initialize_ram_ranges(void)
+@@ -2719,6 +2730,23 @@ initialize_ram_ranges(void)
  	pmap_paddr_t first = first_avail;
  	pmap_paddr_t end = avail_end;
  
@@ -379,10 +379,6 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  	assert(first <= end);
  	assert(first == (first & ~PAGE_MASK));
  	assert(end == (end & ~PAGE_MASK));
- 	avail_page_count = atop(end - first);
- 
- 	need_ram_ranges_init = false;
- }
 @@ -4952,8 +4980,8 @@ pmap_page_protect_options_with_flush_range(
  			}
  #endif
