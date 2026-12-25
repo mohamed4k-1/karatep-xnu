@@ -486,7 +486,7 @@ diff --git a/osfmk/kern/ipc_kobject.c b/osfmk/kern/ipc_kobject.c
  
  #if CONFIG_MACF
  skip_kobjcall:
-@@ -587,6 +633,12 @@ ipc_kobject_server_internal(
+@@ -587,6 +633,12 @@ skip_kobjcall:
  	counter_inc(&kernel_task->messages_received);
  
  	kern_return_t reply_status = ipc_kobject_reply_status(reply);
