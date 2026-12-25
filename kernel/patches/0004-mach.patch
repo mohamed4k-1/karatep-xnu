@@ -206,7 +206,7 @@ diff --git a/osfmk/ipc/ipc_policy.c b/osfmk/ipc/ipc_policy.c
  	mach_exception_code_t code = 0;
  	EXC_GUARD_ENCODE_TYPE(code, GUARD_TYPE_MACH_PORT);
  	EXC_GUARD_ENCODE_FLAVOR(code, reason);
-@@ -2031,10 +2060,42 @@ ipc_sec_policy_configs_validate(void)
+@@ -2031,11 +2060,43 @@ ipc_sec_policy_configs_validate(void)
  STARTUP(TUNABLES, STARTUP_RANK_LAST, ipc_sec_policy_configs_validate);
  #endif /* DEVELOPMENT || DEBUG */
  
@@ -249,6 +249,7 @@ diff --git a/osfmk/ipc/ipc_policy.c b/osfmk/ipc/ipc_policy.c
 +#endif /* DEVELOPMENT || DEBUG */
  	return &ipc_sec_policy_array[p];
  }
+ 
 diff --git a/osfmk/ipc/ipc_policy.h b/osfmk/ipc/ipc_policy.h
 --- a/osfmk/ipc/ipc_policy.h
 +++ b/osfmk/ipc/ipc_policy.h
