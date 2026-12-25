@@ -544,6 +544,163 @@ hakios_fb24_handover(void)
 	fb24_handed_over = true;
 }
 
+extern unsigned long gVirtBase, gPhysBase, gPhysSize;
+extern void psci_system_reset(void);
+
+/*
+ * Optional lk2nd ramoops console mirror (/chosen/hakios,ramoops-con = { pa, size }).
+ * Uses XNU's existing linear Write-Back RAM mapping (gVirtBase + (pa - gPhysBase)) and cleans
+ * dirty cache lines to PoC on every newline and on loader_return() so logs survive warm reset.
+ */
+#define HK_RAMOOPS_SIG         0x43474244u /* "DBGC" */
+#define HK_RAMOOPS_HEAD_KEEP   (32u * 1024u)
+#define HK_RAMOOPS_SLIDE_CHUNK (64u * 1024u)
+#define HK_IMEM_BASE           0x08600000ULL
+#define HK_RESTART_REASON_OFF  0x65Cu
+#define HK_FASTBOOT_MODE       0x77665500u
+
+struct hk_pram_buf {
+	uint32_t sig;
+	uint32_t offt;
+	uint32_t size;
+	uint8_t  data[];
+};
+
+static struct hk_pram_buf *ramoops_buf;
+static uint32_t ramoops_cap;
+static uint32_t ramoops_len;
+static uint32_t ramoops_flushed;
+static vm_offset_t imem_restart_va;
+
+static void
+hakios_ramoops_clean(uintptr_t start, uintptr_t end)
+{
+	for (uintptr_t p = start & ~63UL; p < end; p += 64) {
+		__asm__ volatile ("dc cvac, %0" : : "r" (p) : "memory");
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+}
+
+static void
+hakios_ramoops_flush_all(void)
+{
+	if (ramoops_buf == NULL) {
+		return;
+	}
+	ramoops_buf->size = ramoops_len;
+	hakios_ramoops_clean((uintptr_t)ramoops_buf, (uintptr_t)ramoops_buf->data + ramoops_len);
+	ramoops_flushed = ramoops_len;
+}
+
+static void
+hakios_ramoops_putc(char c)
+{
+	if (ramoops_buf == NULL || ramoops_cap == 0) {
+		return;
+	}
+	if (ramoops_len >= ramoops_cap) {
+		static const char note[] = "\n[...dropped...]\n";
+		uint32_t note_len = sizeof(note) - 1;
+		uint32_t keep = HK_RAMOOPS_HEAD_KEEP;
+		uint32_t drop = HK_RAMOOPS_SLIDE_CHUNK;
+		if (keep + drop + note_len >= ramoops_len) {
+			ramoops_len = 0;
+		} else {
+			uint32_t src = keep + drop;
+			uint32_t dst = keep + note_len;
+			uint32_t remain = ramoops_len - src;
+			for (uint32_t i = 0; i < note_len; i++) {
+				ramoops_buf->data[keep + i] = (uint8_t)note[i];
+			}
+			for (uint32_t i = 0; i < remain; i++) {
+				ramoops_buf->data[dst + i] = ramoops_buf->data[src + i];
+			}
+			ramoops_len = dst + remain;
+		}
+		ramoops_buf->size = ramoops_len;
+		hakios_ramoops_flush_all();
+	}
+	ramoops_buf->data[ramoops_len++] = (uint8_t)c;
+	ramoops_buf->size = ramoops_len;
+	if (c == '\n' || (ramoops_len - ramoops_flushed) >= 64u) {
+		uintptr_t h = (uintptr_t)ramoops_buf;
+		uintptr_t s = (uintptr_t)ramoops_buf->data + ramoops_flushed;
+		uintptr_t e = (uintptr_t)ramoops_buf->data + ramoops_len;
+		__asm__ volatile ("dc cvac, %0" : : "r" (h) : "memory");
+		hakios_ramoops_clean(s, e);
+		ramoops_flushed = ramoops_len;
+	}
+}
+
+static void
+hakios_ramoops_init_from_dt(void)
+{
+	DTEntry chosen;
+	void const *prop;
+	unsigned int prop_size;
+	uint64_t const *r;
+	uint64_t pa, sz;
+
+	if (ramoops_buf != NULL) {
+		return;
+	}
+	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
+	    SecureDTGetProperty(chosen, "hakios,ramoops-con", &prop, &prop_size) != kSuccess ||
+	    prop_size < 2 * sizeof(uint64_t)) {
+		return;
+	}
+	r = (uint64_t const *)prop;
+	pa = r[0];
+	sz = r[1];
+	if (pa == 0 || sz <= sizeof(struct hk_pram_buf) + 1024u || sz > (16u << 20)) {
+		return;
+	}
+	if (gPhysBase == 0 || pa < gPhysBase || pa + sz > gPhysBase + gPhysSize) {
+		return;
+	}
+	if (imem_restart_va == 0) {
+		imem_restart_va = ml_io_map((vm_offset_t)HK_IMEM_BASE, 0x1000u);
+	}
+	ramoops_buf = (struct hk_pram_buf *)(uintptr_t)(gVirtBase + (pa - gPhysBase));
+	ramoops_cap = (uint32_t)(sz - sizeof(struct hk_pram_buf));
+	ramoops_buf->sig = HK_RAMOOPS_SIG;
+	ramoops_buf->offt = 0;
+	ramoops_buf->size = 0;
+	ramoops_len = 0;
+	ramoops_flushed = 0;
+	/* Replay early lines buffered before init. */
+	for (uint32_t i = 0; i < loader_log_len && i < LOADER_LOG_HEAD; i++) {
+		hakios_ramoops_putc(loader_log[i]);
+	}
+	hakios_ramoops_flush_all();
+}
+
+static void
+hakios_maybe_reboot_fastboot(void)
+{
+	uint32_t pf = 0;
+	uint64_t frq, start;
+
+	if (ramoops_buf == NULL) {
+		return;
+	}
+	if (!PE_parse_boot_argn("panic_fastboot", &pf, sizeof(pf)) || pf == 0) {
+		return;
+	}
+	hakios_ramoops_flush_all();
+	frq = __builtin_arm_rsr64("CNTFRQ_EL0");
+	if (frq != 0) {
+		start = __builtin_arm_rsr64("CNTVCT_EL0");
+		while ((__builtin_arm_rsr64("CNTVCT_EL0") - start) < frq * 3ULL) {
+		}
+	}
+	if (imem_restart_va != 0) {
+		*(volatile uint32_t *)(imem_restart_va + HK_RESTART_REASON_OFF) = HK_FASTBOOT_MODE;
+		__asm__ volatile ("dsb sy" ::: "memory");
+	}
+	psci_system_reset();
+}
+
 void
 hakios_fb24_init_from_dt(void)
 {
@@ -553,6 +710,7 @@ hakios_fb24_init_from_dt(void)
 	uint64_t const *fb;
 	vm_offset_t va;
 
+	hakios_ramoops_init_from_dt();
 	if (fb24_base != NULL) {
 		return;
 	}
@@ -589,6 +747,7 @@ static void
 loader_log_put_locked(char c)
 {
 	hakios_fb24_putc(c);
+	hakios_ramoops_putc(c);
 	if (!loader_log_linear && !loader_keep_replaying) {
 		loader_keep_char(c);
 	}
@@ -918,6 +1077,8 @@ loader_return(void)
 			loader_log_putc(*c);
 		}
 	}
+	hakios_ramoops_flush_all();
+	hakios_maybe_reboot_fastboot();
 	loader_jump(0, 0);
 }
 

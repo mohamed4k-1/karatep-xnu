@@ -37,6 +37,24 @@ extern void shim_jump_xnu(uint64_t entry_pa, uint64_t boot_args_pa) __attribute_
 #define PANIC_RESERVE   0x00100000ULL
 #define PANIC_LOG_SIZE  0x00080000u
 
+/* Match lk2nd-msm8952 ramoops region: SCRATCH_ADDR (0xA0100000) + 511MB - 512KB = 0xBFF80000.
+ * `fastboot oem ramoops console` stages the pram_buf at +0x40000 (0xBFFC0000, 256 KB). */
+#define RAMOOPS_BASE     0xBFF80000ULL
+#define RAMOOPS_SIZE     0x00080000ULL
+#define RAMOOPS_CON_BASE 0xBFFC0000ULL
+#define RAMOOPS_CON_SIZE 0x00040000u
+#define RAMOOPS_SIG      0x43474244u /* "DBGC" */
+#define RESTART_REASON_ADDR 0x0860065CULL /* MSM_SHARED_IMEM_BASE + 0x65C */
+#define FASTBOOT_MODE    0x77665500u
+#define PSCI_SYSTEM_RESET 0x84000009u
+
+struct pram_buf {
+	uint32_t sig;
+	uint32_t offt;
+	uint32_t size;
+	uint8_t  data[];
+};
+
 #define KERNEL_VIRT_BASE    0xFFFFFFF004000000ULL
 #define KERNEL_LINK_OFFSET  0x03000000ULL
 #define PAGE_SIZE_MAX       0x4000ULL
@@ -689,6 +707,54 @@ shim_report_exception(uint64_t log_pa, uint64_t log_len, uint64_t reason,
 		}
 	}
 	shim_flush_range(FB_BASE, FB_BASE + FB_SIZE);
+
+	/* Mirror early exception + loader_log into lk2nd ramoops console (MMU is off). */
+	struct pram_buf *rb = (struct pram_buf *)RAMOOPS_CON_BASE;
+	uint32_t cap = RAMOOPS_CON_SIZE - (uint32_t)sizeof(struct pram_buf);
+	uint32_t pos = 0;
+	static const char hdr[] = "=== XNU EARLY EXCEPTION ===\n";
+	if (reason != 0 || rb->sig != RAMOOPS_SIG || rb->size == 0 || rb->size > cap) {
+		rb->sig = RAMOOPS_SIG;
+		rb->offt = 0;
+		for (uint32_t i = 0; hdr[i] && pos < cap; i++) {
+			rb->data[pos++] = (uint8_t)hdr[i];
+		}
+		static const char hex[] = "0123456789abcdef";
+		const char *labels[6] = { "reason=", " esr=", " elr=", " far=", " lr=", " sp=" };
+		uint64_t vals[6] = { reason, esr, elr, far, lr, sp };
+		for (int k = 0; k < 6; k++) {
+			for (int i = 0; labels[k][i] && pos < cap; i++) {
+				rb->data[pos++] = (uint8_t)labels[k][i];
+			}
+			for (int b = 60; b >= 0 && pos < cap; b -= 4) {
+				rb->data[pos++] = (uint8_t)hex[(vals[k] >> b) & 0xf];
+			}
+		}
+		if (pos < cap) {
+			rb->data[pos++] = '\n';
+		}
+		if (log_pa != 0 && log_len > 0 && log_len < (2u << 20)) {
+			const char *log = (const char *)log_pa;
+			uint64_t avail = cap - pos;
+			uint64_t start = log_len > avail ? log_len - avail : 0;
+			for (uint64_t i = start; i < log_len && pos < cap; i++) {
+				rb->data[pos++] = (uint8_t)log[i];
+			}
+		}
+		rb->size = pos;
+	}
+	shim_flush_range(RAMOOPS_CON_BASE, RAMOOPS_CON_BASE + RAMOOPS_CON_SIZE);
+
+	/* Pause briefly so the screen is visible, then warm-reboot into lk2nd fastboot. */
+	uint64_t frq = rd_sysreg_cntfrq();
+	if (frq != 0) {
+		uint64_t start = rd_sysreg_cntvct();
+		while ((rd_sysreg_cntvct() - start) < frq * 3ULL) {
+		}
+	}
+	*(volatile uint32_t *)RESTART_REASON_ADDR = FASTBOOT_MODE;
+	__asm__ volatile ("dsb sy" ::: "memory");
+	(void)psci_smc(PSCI_SYSTEM_RESET, 0, 0, 0);
 }
 
 static int
@@ -857,10 +923,25 @@ shim_main(uint64_t fdt_pa, uint64_t shim_pa, uint64_t payload_pa)
 	uint64_t panic_log_base = phys_base + win_size - PANIC_RESERVE;
 	uint64_t pram_reg[2] = { panic_log_base, PANIC_LOG_SIZE };
 	uint64_t fb24_prop[4] = { FB_BASE, FB_WIDTH, FB_HEIGHT, FB_STRIDE };
+	uint64_t ramoops_prop[2] = { RAMOOPS_BASE, RAMOOPS_SIZE };
+	uint64_t ramoops_con_prop[2] = { RAMOOPS_CON_BASE, RAMOOPS_CON_SIZE };
 	uint32_t disp_size[2] = { FB_WIDTH, FB_HEIGHT };
 	uint8_t zero16[16];
 	s_memset(zero16, 0, sizeof(zero16));
 	s_memset((void *)panic_log_base, 0, PANIC_LOG_SIZE);
+	if (phys_base <= RAMOOPS_BASE && RAMOOPS_BASE + RAMOOPS_SIZE <= phys_base + win_size - PANIC_RESERVE) {
+		struct pram_buf *rb = (struct pram_buf *)RAMOOPS_CON_BASE;
+		static const char boot_hdr[] = "=== hakios XNU boot (karatep) ===\n";
+		rb->sig = RAMOOPS_SIG;
+		rb->offt = 0;
+		uint32_t n = 0;
+		while (boot_hdr[n]) {
+			rb->data[n] = (uint8_t)boot_hdr[n];
+			n++;
+		}
+		rb->size = n;
+		shim_flush_range(RAMOOPS_CON_BASE, RAMOOPS_CON_BASE + 128ULL);
+	}
 
 	dt_begin(&w, "device-tree");
 	dt_prop_str(&w, "model", "iPhone10,6");
@@ -886,6 +967,10 @@ shim_main(uint64_t fdt_pa, uint64_t shim_pa, uint64_t payload_pa)
 	dt_prop_str(&w, "psci-method", "smc");
 	dt_prop_str(&w, "darwin-board", "karatep");
 	dt_prop(&w, "hakios,fb24", fb24_prop, sizeof(fb24_prop));
+	if (phys_base <= RAMOOPS_BASE && RAMOOPS_BASE + RAMOOPS_SIZE <= phys_base + win_size - PANIC_RESERVE) {
+		dt_prop(&w, "hakios,ramoops", ramoops_prop, sizeof(ramoops_prop));
+		dt_prop(&w, "hakios,ramoops-con", ramoops_con_prop, sizeof(ramoops_con_prop));
+	}
 	dt_prop_u64(&w, "unique-chip-id", 0x004b415241544550ULL);
 	dt_prop_u32(&w, "chip-id", 0x8015);
 	dt_prop_u32(&w, "board-id", 0x06);
@@ -1006,10 +1091,10 @@ shim_main(uint64_t fdt_pa, uint64_t shim_pa, uint64_t payload_pa)
 	ba->deviceTreeP = dt_pa - slide;
 	ba->deviceTreeLength = dt_len;
 	if (rd_size != 0) {
-		static const char cmdline_rd[] = "debug=0x8 cpus=8 rd=md0 -v tb24=0 sdhci_msm=1 touchscreen=1";
+		static const char cmdline_rd[] = "debug=0x8 cpus=8 rd=md0 -v tb24=0 sdhci_msm=1 touchscreen=1 panic_fastboot=1";
 		s_memcpy(ba->commandLine, cmdline_rd, sizeof(cmdline_rd));
 	} else {
-		static const char cmdline_no_rd[] = "debug=0x8 cpus=8 -v tb24=0 sdhci_msm=1";
+		static const char cmdline_no_rd[] = "debug=0x8 cpus=8 -v tb24=0 sdhci_msm=1 panic_fastboot=1";
 		s_memcpy(ba->commandLine, cmdline_no_rd, sizeof(cmdline_no_rd));
 	}
 

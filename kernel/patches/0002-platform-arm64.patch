@@ -339,7 +339,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  #include <san/kasan.h>
  #include <sys/cdefs.h>
  
-@@ -128,6 +130,11 @@ _Static_assert(ARM_PGBYTES == PMAP_ROOT_ALLOC_SIZE, "Unexpected L1 Size");
+@@ -128,6 +130,15 @@ _Static_assert(ARM_PGBYTES == PMAP_ROOT_ALLOC_SIZE, "Unexpected L1 Size");
  
  extern u_int32_t random(void); /* from <libkern/libkern.h> */
  
@@ -348,10 +348,57 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
 +extern pmap_paddr_t hakios_normal_nc_lo, hakios_normal_nc_hi;
 +pmap_paddr_t hakios_normal_nc_lo, hakios_normal_nc_hi;
 +
++/* hakios: optional physical range reserved from early page allocation (e.g. lk2nd ramoops) */
++extern pmap_paddr_t hakios_reserve_lo, hakios_reserve_hi;
++pmap_paddr_t hakios_reserve_lo, hakios_reserve_hi;
++
  static bool alloc_asid(pmap_t pmap);
  static void free_asid(pmap_t pmap);
  static void flush_mmu_tlb_region_asid_async(vm_offset_t va, size_t length, pmap_t pmap, bool last_level_only, bool strong);
-@@ -4952,8 +4959,8 @@ pmap_page_protect_options_with_flush_range(
+@@ -2719,10 +2730,31 @@ initialize_ram_ranges(void)
+ 	pmap_paddr_t first = first_avail;
+ 	pmap_paddr_t end = avail_end;
+ 
++	if (hakios_reserve_lo == 0 && hakios_reserve_hi == 0) {
++		DTEntry chosen;
++		void const *prop = NULL;
++		unsigned int prop_size = 0;
++		if (SecureDTLookupEntry(NULL, "/chosen", &chosen) == kSuccess &&
++		    SecureDTGetProperty(chosen, "hakios,ramoops", &prop, &prop_size) == kSuccess &&
++		    prop_size >= 2 * sizeof(uint64_t)) {
++			const uint64_t *r = (const uint64_t *)prop;
++			pmap_paddr_t lo = (pmap_paddr_t)(r[0] & ~(uint64_t)PAGE_MASK);
++			pmap_paddr_t hi = (pmap_paddr_t)((r[0] + r[1] + (uint64_t)PAGE_MASK) & ~(uint64_t)PAGE_MASK);
++			if (lo >= first && hi <= end && lo < hi) {
++				hakios_reserve_lo = lo;
++				hakios_reserve_hi = hi;
++			}
++		}
++	}
++
+ 	assert(first <= end);
+ 	assert(first == (first & ~PAGE_MASK));
+ 	assert(end == (end & ~PAGE_MASK));
+-	avail_page_count = atop(end - first);
++	if (hakios_reserve_lo < hakios_reserve_hi && hakios_reserve_lo >= first && hakios_reserve_hi <= end) {
++		avail_page_count = atop((end - first) - (hakios_reserve_hi - hakios_reserve_lo));
++	} else {
++		avail_page_count = atop(end - first);
++	}
+ 
+ 	need_ram_ranges_init = false;
+ }
+@@ -2765,6 +2797,9 @@ pmap_next_page(
+ 		initialize_ram_ranges();
+ 	}
+ 
++	if (hakios_reserve_lo < hakios_reserve_hi && first_avail == hakios_reserve_lo) {
++		first_avail = hakios_reserve_hi;
++	}
+ 	if (first_avail != avail_end) {
+ 		*pnum = (ppnum_t)atop(first_avail);
+ 		first_avail += PAGE_SIZE;
+@@ -4952,8 +4987,8 @@ pmap_page_protect_options_with_flush_range(
  			}
  #endif
  			if (remove && (options & PMAP_OPTIONS_COMPRESSOR)) {
@@ -362,7 +409,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  			}
  			goto protect_skip_pve_pass1;
  		}
-@@ -6028,7 +6035,11 @@ wimg_to_pte(unsigned int wimg, pmap_paddr_t pa)
+@@ -6028,7 +6063,11 @@ wimg_to_pte(unsigned int wimg, pmap_paddr_t pa)
  		pte |= ARM_PTE_NX | ARM_PTE_PNX;
  		break;
  	case VM_WIMG_WCOMB:
@@ -375,7 +422,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  			pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITECOMB);
  		} else {
  #if HAS_FEAT_XS
-@@ -7235,7 +7246,8 @@ void
+@@ -7235,7 +7274,8 @@ void
  pmap_sync_page_attributes_phys(
  	ppnum_t pp)
  {
@@ -385,7 +432,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  }
  
  #if CONFIG_COREDUMP
-@@ -12243,7 +12255,8 @@ pmap_cs_lockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
+@@ -12243,7 +12283,8 @@ pmap_cs_lockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
  #if XNU_MONITOR
  	pmap_ppl_lockdown_pages(kva, size, PVH_FLAG_LOCKDOWN_CS, ppl_writable);
  #else
@@ -395,7 +442,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  #endif
  }
  
-@@ -12253,7 +12266,8 @@ pmap_cs_unlockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
+@@ -12253,7 +12294,8 @@ pmap_cs_unlockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
  #if XNU_MONITOR
  	pmap_ppl_unlockdown_pages(kva, size, PVH_FLAG_LOCKDOWN_CS, ppl_writable);
  #else
