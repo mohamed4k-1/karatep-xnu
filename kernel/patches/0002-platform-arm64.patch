@@ -1313,21 +1313,33 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	if (cdp->cpu_set_decrementer_func) {
  		cdp->cpu_set_decrementer_func(dec_value);
  	} else {
-@@ -2490,7 +2585,12 @@ ml_set_decrementer(uint32_t dec_value)
+@@ -2490,7 +2585,22 @@ ml_set_decrementer(uint32_t dec_value)
  static inline uint64_t
  speculative_timebase(void)
  {
 -	return __builtin_arm_rsr64(KERNEL_CNTVCT_EL0);
++	/* hakios: MSM8937 A53 CNTVCT_EL0 can read 0/glitch (erratum 858921); retry and keep monotonic floor. */
++	static uint64_t hk_last_tb;
 +	uint64_t v = __builtin_arm_rsr64(KERNEL_CNTVCT_EL0);
 +	if (__improbable(v == 0)) {
-+		__builtin_arm_isb(ISB_SY);
-+		v = __builtin_arm_rsr64(KERNEL_CNTVCT_EL0);
++		for (int i = 0; i < 16 && v == 0; i++) {
++			__builtin_arm_isb(ISB_SY);
++			v = __builtin_arm_rsr64(KERNEL_CNTVCT_EL0);
++		}
++		if (__improbable(v == 0)) {
++			v = __atomic_load_n(&hk_last_tb, __ATOMIC_RELAXED);
++		}
++	} else {
++		uint64_t last = __atomic_load_n(&hk_last_tb, __ATOMIC_RELAXED);
++		if (__improbable(v > last + 19200ULL)) {
++			__atomic_store_n(&hk_last_tb, v, __ATOMIC_RELAXED);
++		}
 +	}
 +	return hakios_timebase(v);
  }
  
  /**
-@@ -2502,7 +2602,7 @@ static inline uint64_t
+@@ -2502,7 +2612,7 @@ static inline uint64_t
  nonspeculative_timebase(void)
  {
  #if   __ARM_ARCH_8_6__
@@ -1336,7 +1348,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  #else
  	// ISB required by ARMV7C.b section B8.1.2 & ARMv8 section D6.1.2
  	// "Reads of CNT[PV]CT[_EL0] can occur speculatively and out of order relative
-@@ -2619,6 +2719,11 @@ ml_get_decrementer(void)
+@@ -2619,6 +2729,11 @@ ml_get_decrementer(void)
  		assert(wide_val == (uint64_t)dec);
  	}
  
@@ -1348,7 +1360,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	return dec;
  }
  
-@@ -2677,6 +2782,12 @@ _enable_timebase_event_stream(uint32_t bit_index)
+@@ -2677,6 +2792,12 @@ _enable_timebase_event_stream(uint32_t bit_index)
  
  	uint64_t cntkctl = __builtin_arm_rsr64(KERNEL_CNTKCTL_EL1);
  
@@ -1361,7 +1373,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	cntkctl |= (bit_index << CNTKCTL_EL1_EVENTI_SHIFT);
  	cntkctl |= CNTKCTL_EL1_EVNTEN;
  	cntkctl |= CNTKCTL_EL1_EVENTDIR; /* 1->0; why not? */
-@@ -2685,7 +2796,7 @@ _enable_timebase_event_stream(uint32_t bit_index)
+@@ -2685,7 +2806,7 @@ _enable_timebase_event_stream(uint32_t bit_index)
  	 * If the SOC supports it (and it isn't broken), enable
  	 * EL0 access to the timebase registers.
  	 */
@@ -1370,7 +1382,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  		cntkctl |= (CNTKCTL_EL1_PL0PCTEN | CNTKCTL_EL1_PL0VCTEN);
  	}
  
-@@ -2708,11 +2819,19 @@ _enable_virtual_timer(void)
+@@ -2708,11 +2829,19 @@ _enable_virtual_timer(void)
  	uint64_t cntvctl = CNTV_CTL_EL0_ENABLE; /* One wants to use 32 bits, but "mrs" prefers it this way */
  
  	__builtin_arm_wsr64(KERNEL_CNTV_CTL_EL0, cntvctl);
@@ -1390,7 +1402,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  }
  
  void
-@@ -2762,6 +2881,9 @@ wfe_timeout_configure(void)
+@@ -2762,6 +2891,9 @@ wfe_timeout_configure(void)
  		events_per_sec = USEC_PER_SEC;
  	}
  	ticks_per_sec = gPEClockFrequencyInfo.timebase_frequency_hz;
@@ -1400,7 +1412,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	ticks_per_event = ticks_per_sec / events_per_sec;
  
  	/* Bit index of next power of two greater than ticks_per_event */
-@@ -3394,6 +3516,17 @@ ml_unsafe_kernel_text_init(void)
+@@ -3394,6 +3526,17 @@ ml_unsafe_kernel_text_init(void)
  	    size == sizeof(int)) {
  		_unsafe_kernel_text_initialized = true;
  		_unsafe_kernel_text = (0 == *(const int *)value);

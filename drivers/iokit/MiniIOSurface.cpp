@@ -2596,8 +2596,16 @@ IOSurfaceRootUserClient::methodCommPageAddress(IOExternalMethodArguments * args)
 		}
 	}
 	if (fCommPageMap != NULL) {
+		static uint32_t hk_cp_log;
 		args->scalarOutput[0] = fCommPageMap->getAddress();
 		args->scalarOutputCount = 1;
+		if (hk_cp_log < 16) {
+			char pname[32] = "?";
+			hk_cp_log++;
+			proc_selfname(pname, sizeof(pname));
+			IOLog("MiniIOSurface: commpage mapped for %s at 0x%llx\n", pname,
+			    (unsigned long long)args->scalarOutput[0]);
+		}
 		IOLockUnlock(gSurfaceLock);
 		return kIOReturnSuccess;
 	}

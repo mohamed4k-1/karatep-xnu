@@ -613,6 +613,30 @@ diff --git a/osfmk/kern/sched.h b/osfmk/kern/sched.h
 +extern bool sched_slow_secondaries;
 +
  #endif  /* _KERN_SCHED_H_ */
+diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
+--- a/osfmk/kern/sched_clutch.c
++++ b/osfmk/kern/sched_clutch.c
+@@ -1080,7 +1080,19 @@ sched_clutch_root_bucket_deadline_update(
+ 	uint64_t old_deadline = root_bucket->scrb_pqlink.deadline;
+ 	uint64_t new_deadline = sched_clutch_root_bucket_deadline_calculate(root_bucket, timestamp);
+ 	if (__improbable(old_deadline > new_deadline)) {
+-		panic("old_deadline (%llu) > new_deadline (%llu); root_bucket (%d); timestamp (%llu)", old_deadline, new_deadline, root_bucket->scrb_bucket, timestamp);
++		/* hakios: MSM8937 CNTVCT_EL0 can momentarily return 0; log instead of panicking. */
++		static uint32_t hk_clutch_nonmono;
++		if (hk_clutch_nonmono < 8) {
++			extern void loader_log_line(const char *line);
++			char hk_line[160];
++			hk_clutch_nonmono++;
++			snprintf(hk_line, sizeof(hk_line),
++			    "hakios: clutch deadline old=%llu > new=%llu bucket=%d ts=%llu\n",
++			    (unsigned long long)old_deadline, (unsigned long long)new_deadline,
++			    root_bucket->scrb_bucket, (unsigned long long)timestamp);
++			loader_log_line(hk_line);
++		}
++		return;
+ 	}
+ 	if (old_deadline != new_deadline) {
+ 		root_bucket->scrb_pqlink.deadline = new_deadline;
 diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
 --- a/osfmk/kern/sched_prim.c
 +++ b/osfmk/kern/sched_prim.c
