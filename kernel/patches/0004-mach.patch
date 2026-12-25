@@ -191,7 +191,7 @@ diff --git a/osfmk/ipc/ipc_policy.c b/osfmk/ipc/ipc_policy.c
  	/* skip translated and simulated process */
  	ipc_space_policy_t pol = ipc_convert_msg_options_to_space(opts);
  	if (!ipc_should_apply_policy((pol), IPC_SPACE_POLICY_DEFAULT)) {
-@@ -1122,6 +1136,27 @@ ipc_entry_init(
+@@ -1122,6 +1136,28 @@ ipc_entry_init(
  void
  mach_port_guard_exception(uint32_t target, uint64_t payload, unsigned reason)
  {
@@ -211,6 +211,7 @@ diff --git a/osfmk/ipc/ipc_policy.c b/osfmk/ipc/ipc_policy.c
 +	if (allow_legacy_mach_msg &&
 +	    (reason == kGUARD_EXC_INVALID_OPTIONS ||
 +	     reason == kGUARD_EXC_THREAD_SET_STATE ||
++	     reason == kGUARD_EXC_EXCEPTION_BEHAVIOR_ENFORCE ||
 +	     reason == kGUARD_EXC_KOBJECT_REPLY_PORT_SEMANTICS ||
 +	     reason == kGUARD_EXC_REQUIRE_REPLY_PORT_SEMANTICS)) {
 +		return;
@@ -219,7 +220,7 @@ diff --git a/osfmk/ipc/ipc_policy.c b/osfmk/ipc/ipc_policy.c
  	mach_exception_code_t code = 0;
  	EXC_GUARD_ENCODE_TYPE(code, GUARD_TYPE_MACH_PORT);
  	EXC_GUARD_ENCODE_FLAVOR(code, reason);
-@@ -2031,11 +2066,43 @@ ipc_sec_policy_configs_validate(void)
+@@ -2031,11 +2067,43 @@ ipc_sec_policy_configs_validate(void)
  STARTUP(TUNABLES, STARTUP_RANK_LAST, ipc_sec_policy_configs_validate);
  #endif /* DEVELOPMENT || DEBUG */
  
