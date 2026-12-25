@@ -63,6 +63,10 @@ miniamfi_vnode_check_signature(__unused struct vnode *vp, __unused struct label 
 	if (*cs_flags & CS_ADHOC) {
 		*cs_flags |= CS_PLATFORM_BINARY;
 	}
+	{
+		extern void miniamfi_attach_entitlements(struct cs_blob *csblob);
+		miniamfi_attach_entitlements(cs_blob);
+	}
 	return 0;
 }
 
