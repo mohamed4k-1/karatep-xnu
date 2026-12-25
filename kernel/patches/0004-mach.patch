@@ -425,7 +425,7 @@ diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
 diff --git a/osfmk/kern/ipc_kobject.c b/osfmk/kern/ipc_kobject.c
 --- a/osfmk/kern/ipc_kobject.c
 +++ b/osfmk/kern/ipc_kobject.c
-@@ -576,10 +576,126 @@ ipc_kobject_server_internal(
+@@ -576,10 +576,124 @@ ipc_kobject_server_internal(
  	}
  #endif /* CONFIG_MACF */
  
@@ -500,7 +500,6 @@ diff --git a/osfmk/kern/ipc_kobject.c b/osfmk/kern/ipc_kobject.c
 +				}
 +				struct hk_mpl_udata {
 +					NDR_record_t NDR;
-+					kern_return_t RetCode;
 +					mach_msg_type_number_t init_port_setCnt;
 +				};
 +				mach_msg_size_t hk_rsz = (mach_msg_size_t)(sizeof(mach_msg_base_t) +
@@ -527,7 +526,6 @@ diff --git a/osfmk/kern/ipc_kobject.c b/osfmk/kern/ipc_kobject.c
 +					.count = TASK_PORT_REGISTER_MAX,
 +				};
 +				hk_ud->NDR = NDR_record;
-+				hk_ud->RetCode = KERN_SUCCESS;
 +				hk_ud->init_port_setCnt = TASK_PORT_REGISTER_MAX;
 +				ipc_kmsg_free(reply);
 +				reply = hk_reply;
@@ -556,7 +554,7 @@ diff --git a/osfmk/kern/ipc_kobject.c b/osfmk/kern/ipc_kobject.c
  
  #if CONFIG_MACF
  skip_kobjcall:
-@@ -587,6 +703,12 @@ skip_kobjcall:
+@@ -587,6 +701,12 @@ skip_kobjcall:
  	counter_inc(&kernel_task->messages_received);
  
  	kern_return_t reply_status = ipc_kobject_reply_status(reply);
