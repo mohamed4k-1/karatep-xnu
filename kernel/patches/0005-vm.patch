@@ -22,7 +22,7 @@ diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
  				SHARED_REGION_TRACE_ERROR(
  					("shared_region: %p [%d(%s)] map(%p:'%s'): "
  					"not on process' root volume nor preboot volume\n",
-@@ -2348,6 +2360,68 @@ done:
+@@ -2348,6 +2360,76 @@ done:
  	return kr;
  }
  
@@ -75,9 +75,20 @@ diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
 +		}
 +	}
 +	kr = _shared_region_map_and_slide(p, 1, &sf, count, new_m);
-+	printf("sr438: %s[%d] fd=%d cnt=%u slide=0x%x a0=0x%llx->0x%llx kr=%d\n",
-+	    p->p_comm, proc_getpid(p), uap->fd, count, uap->slide,
-+	    (unsigned long long)old_m[0].sfm_address, (unsigned long long)new_m[0].sms_address, kr);
++	{
++		char hk_line[128];
++		extern void loader_log_line(const char *);
++		uint32_t last = count - 1;
++		snprintf(hk_line, sizeof(hk_line),
++		    "sr438: %s[%d] n=%u s=%x a0=%llx->%llx aL=%llx..%llx kr=%d\n",
++		    p->p_comm, proc_getpid(p), count, uap->slide,
++		    (unsigned long long)old_m[0].sfm_address,
++		    (unsigned long long)new_m[0].sms_address,
++		    (unsigned long long)new_m[last].sms_address,
++		    (unsigned long long)(new_m[last].sms_address + new_m[last].sms_size),
++		    kr);
++		loader_log_line(hk_line);
++	}
 +out:
 +	if (old_m != NULL) {
 +		kfree_data(old_m, count * sizeof(old_m[0]));
