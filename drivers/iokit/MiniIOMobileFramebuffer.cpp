@@ -83,6 +83,9 @@ enum {
 #define SWAP_LAYERS_CLEARED     0x108
 #define SWAP26_SIZE             0x588                   /* Darwin 26's request ... */
 #define SWAP26_SHIFT            0x48                    /* ... with these fields that much further on */
+#define SWAP13_SIZE             0x278                   /* Darwin 19 (iOS 13.7): SWAP_ID @ 0x40, SWAP_SURFACE @ 0x44 */
+#define SWAP13_ID               0x40
+#define SWAP13_SURFACE(layer)   (0x44 + 4 * (layer))
 #define SWAP_LAYERS             4
 
 #define kFBNotifyVSync          5
@@ -3226,6 +3229,39 @@ IOMobileFramebufferUserClient::method(uint32_t selector, IOExternalMethodArgumen
 		return kIOReturnSuccess;
 
 	case kFBMethodSwapEnd:
+		if (args->structureInput != NULL && args->structureInputSize == SWAP13_SIZE) {
+			const uint8_t * s13 = (const uint8_t *) args->structureInput;
+			uint8_t old[SWAP_SIZE];
+			uint32_t swapID = 0, mask = 0;
+			static uint32_t hk_s13_log;
+
+			bzero(old, sizeof(old));
+			memcpy(&swapID, s13 + SWAP13_ID, sizeof(swapID));
+			memcpy(old + SWAP_ID, &swapID, sizeof(swapID));
+			for (uint32_t layer = 0; layer < SWAP_LAYERS; layer++) {
+				uint32_t sid = 0;
+				memcpy(&sid, s13 + SWAP13_SURFACE(layer), sizeof(sid));
+				if (sid != 0) {
+					uint32_t one = 1;
+					uint32_t rect[4] = { 0, 0, fOwner->fWidth, fOwner->fHeight };
+					memcpy(old + SWAP_SURFACE(layer), &sid, sizeof(sid));
+					memcpy(old + SWAP_ENABLED(layer), &one, sizeof(one));
+					memcpy(old + SWAP_SOURCE(layer), rect, sizeof(rect));
+					memcpy(old + SWAP_DEST(layer), rect, sizeof(rect));
+					mask |= (1u << layer);
+				}
+			}
+			memcpy(old + SWAP_LAYERS_SET, &mask, sizeof(mask));
+			if (hk_s13_log < 4) {
+				hk_s13_log++;
+				IOLog("MiniIOMobileFramebuffer: iOS13 SwapEnd id=%u mask=%#x surf0=%u surf1=%u\n",
+				    swapID, mask,
+				    *(const uint32_t *)(s13 + SWAP13_SURFACE(0)),
+				    *(const uint32_t *)(s13 + SWAP13_SURFACE(1)));
+			}
+			fOwner->present(old);
+			return kIOReturnSuccess;
+		}
 		if (args->structureInput == NULL || args->structureInputSize < SWAP_SIZE) {
 			IOLog("MiniIOMobileFramebuffer: swap request of %u bytes, expected %u\n", args->structureInputSize, SWAP_SIZE);
 			return kIOReturnBadArgument;

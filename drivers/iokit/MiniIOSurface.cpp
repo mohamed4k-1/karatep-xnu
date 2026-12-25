@@ -47,6 +47,7 @@ static_assert(sizeof(struct minisurf_result) + 20 * sizeof(struct minisurf_plane
 /* IOConnectCallMethod selectors of IOSurfaceRootUserClient (Darwin 16.5) */
 enum {
 	kSurfaceMethodCreate            = 0,
+	kSurfaceMethodLookup2           = 2,    /* iOS 13.7: in 12 bytes (sid, ...); out minisurf_result13 (0xdd0) */
 	kSurfaceMethodLookup            = 4,
 	kSurfaceMethodSetYCbCrMatrix    = 5,
 	kSurfaceMethodWrapClientImage   = 6,
@@ -2436,6 +2437,30 @@ IOSurfaceRootUserClient::method(uint32_t selector, IOExternalMethodArguments * a
 		return methodCommPageAddress(args);
 	case kSurfaceMethodCreate:
 		return methodCreate(args);
+	case kSurfaceMethodLookup2: {
+		/*
+		 * iOS 13.7 IOSurface.framework calls selector 2 with a 12-byte input
+		 * starting with sid and expects a full 0xdd0-byte result copied over
+		 * client+0x58 (leaving out zeroed cleared client->shared -> far=0x2a).
+		 */
+		if (args->structureInput == NULL || args->structureInputSize < sizeof(uint32_t)) {
+			return kIOReturnBadArgument;
+		}
+		const uint32_t * w = (const uint32_t *) args->structureInput;
+		uint32_t sid = w[0];
+		static uint32_t hk_sel2_log;
+		if (hk_sel2_log < 8) {
+			hk_sel2_log++;
+			IOLog("MiniIOSurface: sel 2 sid=%u a1=%#x a2=%#x\n", sid,
+			    args->structureInputSize >= 8 ? w[1] : 0,
+			    args->structureInputSize >= 12 ? w[2] : 0);
+		}
+		IOLockLock(gSurfaceLock);
+		ref = findRef(sid, false);
+		ret = ref != NULL ? returnSurface(ref, false, args) : kIOReturnNotFound;
+		IOLockUnlock(gSurfaceLock);
+		return ret;
+	}
 	case kSurfaceMethodLookup:
 		return methodLookup(args);
 	case kSurfaceMethodLookupFromPort:
