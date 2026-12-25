@@ -88,7 +88,9 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 
 #define SDHCI_CMD_INHIBIT       (1u << 0)
 #define SDHCI_DATA_INHIBIT      (1u << 1)
+#define SDHCI_TRNS_BLK_CNT_EN   (1u << 1)
 #define SDHCI_TRNS_READ         (1u << 4)
+#define SDHCI_TRNS_MULTI        (1u << 5)
 #define SDHCI_CMD_RESP_NONE     (0u << 0)
 #define SDHCI_CMD_RESP_LONG     (1u << 0)
 #define SDHCI_CMD_RESP_SHORT    (2u << 0)
@@ -571,6 +573,167 @@ emmc_read_sector_locked(uint32_t lba, uint8_t *buf)
 	return emmc_read_sector_diag(lba, buf, NULL);
 }
 
+static bool emmc_cmd18_ok = true;
+static int emmc_cmd18_fails;
+
+/* Multi-block PIO read (CMD18 + explicit CMD12 stop) for large APFS/DSC reads; read-only. */
+static int
+emmc_read_multi_diag(uint32_t lba, uint32_t n_sec, uint8_t *buf, struct sdhci_diag *d)
+{
+	uint64_t t0 = __builtin_arm_rsr64("CNTVCT_EL0");
+	uint64_t until;
+	struct sdhci_diag local;
+
+	if (d == NULL) {
+		d = &local;
+	}
+	d->step = 1;
+	d->st = 0;
+	d->st_end = 0;
+	d->ps = 0;
+	d->r0 = 0;
+	d->words = 0;
+	d->us = 0;
+
+	if (sdhc1_va == 0) {
+		return ENXIO;
+	}
+	until = cntvct_deadline_ms(100);
+	while (mmio_r32(sdhc1_va, SDHCI_PRESENT_STATE) & (SDHCI_CMD_INHIBIT | SDHCI_DATA_INHIBIT)) {
+		if (__builtin_arm_rsr64("CNTVCT_EL0") >= until) {
+			d->ps = mmio_r32(sdhc1_va, SDHCI_PRESENT_STATE);
+			d->st = mmio_r32(sdhc1_va, SDHCI_INT_STATUS);
+			d->st_end = d->st;
+			d->us = cntvct_elapsed_us(t0);
+			return ETIMEDOUT;
+		}
+		__asm__ volatile ("yield");
+	}
+	uint32_t hcw = mmio_r32(sdhc1_va, SDHCI_HOST_CTRL_W);
+	if (hcw & SDHCI_HOST_DMA_MASK) {
+		mmio_w32(sdhc1_va, SDHCI_HOST_CTRL_W, hcw & ~SDHCI_HOST_DMA_MASK);
+	}
+	mmio_w32(sdhc1_va, SDHCI_INT_SIGNAL, 0);
+	mmio_w32(sdhc1_va, SDHCI_INT_STATUS, 0xffffffffu);
+	mmio_w32(sdhc1_va, SDHCI_INT_ENABLE, SDHCI_INT_ENABLE_MASK);
+
+	mmio_w16(sdhc1_va, SDHCI_BLOCK_SIZE, SECTOR_SIZE);
+	mmio_w16(sdhc1_va, SDHCI_BLOCK_COUNT, (uint16_t)n_sec);
+	mmio_w32(sdhc1_va, SDHCI_ARGUMENT, lba);
+	mmio_w16(sdhc1_va, SDHCI_TRANSFER_MODE,
+	    SDHCI_TRNS_MULTI | SDHCI_TRNS_BLK_CNT_EN | SDHCI_TRNS_READ);
+	__asm__ volatile ("dsb sy" ::: "memory");
+	mmio_w16(sdhc1_va, SDHCI_COMMAND, (18u << 8) | SDHCI_CMD_DATA | SDHCI_CMD_INDEX |
+	    SDHCI_CMD_CRC | SDHCI_CMD_RESP_SHORT);
+	__asm__ volatile ("dsb sy" ::: "memory");
+
+	/* Wait for CMD18 response */
+	d->step = 2;
+	until = cntvct_deadline_ms(100);
+	for (;;) {
+		uint32_t st = mmio_r32(sdhc1_va, SDHCI_INT_STATUS);
+		d->st = st;
+		if (st & SDHCI_INT_ERROR) {
+			d->ps = mmio_r32(sdhc1_va, SDHCI_PRESENT_STATE);
+			d->st_end = st;
+			d->us = cntvct_elapsed_us(t0);
+			mmio_w32(sdhc1_va, SDHCI_INT_STATUS, st);
+			return EIO;
+		}
+		if (st & SDHCI_INT_RESPONSE) {
+			d->r0 = mmio_r32(sdhc1_va, SDHCI_RESPONSE);
+			mmio_w32(sdhc1_va, SDHCI_INT_STATUS, SDHCI_INT_RESPONSE);
+			break;
+		}
+		if (__builtin_arm_rsr64("CNTVCT_EL0") >= until) {
+			d->ps = mmio_r32(sdhc1_va, SDHCI_PRESENT_STATE);
+			d->st_end = st;
+			d->us = cntvct_elapsed_us(t0);
+			return ETIMEDOUT;
+		}
+		__asm__ volatile ("yield");
+	}
+
+	/* Drain n_sec sectors */
+	d->step = 3;
+	for (uint32_t s = 0; s < n_sec; s++) {
+		until = cntvct_deadline_ms(200);
+		for (;;) {
+			uint32_t st = mmio_r32(sdhc1_va, SDHCI_INT_STATUS);
+			d->st = st;
+			if (st & SDHCI_INT_ERROR) {
+				d->ps = mmio_r32(sdhc1_va, SDHCI_PRESENT_STATE);
+				d->st_end = st;
+				d->us = cntvct_elapsed_us(t0);
+				mmio_w32(sdhc1_va, SDHCI_INT_STATUS, st);
+				return EIO;
+			}
+			if (st & SDHCI_INT_DATA_AVAIL) {
+				mmio_w32(sdhc1_va, SDHCI_INT_STATUS, SDHCI_INT_DATA_AVAIL);
+				break;
+			}
+			if (__builtin_arm_rsr64("CNTVCT_EL0") >= until) {
+				d->ps = mmio_r32(sdhc1_va, SDHCI_PRESENT_STATE);
+				d->st_end = st;
+				d->us = cntvct_elapsed_us(t0);
+				return ETIMEDOUT;
+			}
+			__asm__ volatile ("yield");
+		}
+		uint8_t *dst = buf + s * SECTOR_SIZE;
+		for (uint32_t i = 0; i < SECTOR_SIZE / 4u; i++) {
+			uint32_t w = mmio_r32(sdhc1_va, SDHCI_BUFFER);
+			dst[i * 4u + 0u] = (uint8_t)(w);
+			dst[i * 4u + 1u] = (uint8_t)(w >> 8);
+			dst[i * 4u + 2u] = (uint8_t)(w >> 16);
+			dst[i * 4u + 3u] = (uint8_t)(w >> 24);
+			d->words++;
+		}
+	}
+
+	/* Explicit CMD12 STOP_TRANSMISSION (R1b) */
+	d->step = 4;
+	mmio_w32(sdhc1_va, SDHCI_ARGUMENT, 0);
+	__asm__ volatile ("dsb sy" ::: "memory");
+	mmio_w16(sdhc1_va, SDHCI_COMMAND, (12u << 8) | SDHCI_CMD_INDEX |
+	    SDHCI_CMD_CRC | SDHCI_CMD_RESP_BUSY);
+	__asm__ volatile ("dsb sy" ::: "memory");
+
+	until = cntvct_deadline_ms(200);
+	bool got_cmd = false, got_data_end = false;
+	for (;;) {
+		uint32_t st = mmio_r32(sdhc1_va, SDHCI_INT_STATUS);
+		d->st = st;
+		if (st & SDHCI_INT_ERROR) {
+			d->ps = mmio_r32(sdhc1_va, SDHCI_PRESENT_STATE);
+			d->st_end = st;
+			d->us = cntvct_elapsed_us(t0);
+			mmio_w32(sdhc1_va, SDHCI_INT_STATUS, st);
+			return EIO;
+		}
+		if (st & SDHCI_INT_RESPONSE) {
+			mmio_w32(sdhc1_va, SDHCI_INT_STATUS, SDHCI_INT_RESPONSE);
+			got_cmd = true;
+		}
+		if (st & SDHCI_INT_DATA_END) {
+			mmio_w32(sdhc1_va, SDHCI_INT_STATUS, SDHCI_INT_DATA_END);
+			got_data_end = true;
+		}
+		if (got_cmd && got_data_end) {
+			d->st_end = st;
+			d->us = cntvct_elapsed_us(t0);
+			return 0;
+		}
+		if (__builtin_arm_rsr64("CNTVCT_EL0") >= until) {
+			d->ps = mmio_r32(sdhc1_va, SDHCI_PRESENT_STATE);
+			d->st_end = st;
+			d->us = cntvct_elapsed_us(t0);
+			return ETIMEDOUT;
+		}
+		__asm__ volatile ("yield");
+	}
+}
+
 static int
 emmc_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
 {
@@ -653,11 +816,36 @@ emmc_strategy_range(struct buf *bp, bool ready, uint64_t base_lba, uint64_t max_
 		mapped = true;
 	}
 	lck_mtx_lock(&emmc_lock);
-	for (uint32_t i = 0; i < count / SECTOR_SIZE; i++) {
-		uint32_t sec = (uint32_t)(base_lba + lba + i);
+	uint32_t total_sec = count / SECTOR_SIZE;
+	uint32_t done_sec = 0;
+	while (done_sec < total_sec) {
+		uint32_t rem = total_sec - done_sec;
+		uint32_t sec = (uint32_t)(base_lba + lba + done_sec);
 		struct sdhci_diag d;
+
+		if (emmc_cmd18_ok && rem > 1) {
+			uint32_t chunk = rem > 128u ? 128u : rem;
+			err = emmc_read_multi_diag(sec, chunk, (uint8_t *)addr + done_sec * SECTOR_SIZE, &d);
+			if (err == 0) {
+				done_sec += chunk;
+				continue;
+			}
+			sdhci_swreset_lines(SDHCI_SWRST_CMD | SDHCI_SWRST_DATA);
+			emmc_cmd18_fails++;
+			if (emmc_cmd18_fails <= 2) {
+				char line[96];
+				snprintf(line, sizeof(line),
+				    "sdhc1: cmd18 fallback lba=%u n=%u e=%d s=%u st=0x%x\n",
+				    sec, chunk, err, d.step, d.st);
+				loader_log_line(line);
+			}
+			if (emmc_cmd18_fails >= 2) {
+				emmc_cmd18_ok = false;
+			}
+			err = 0;
+		}
 		for (int retry = 0; retry < 3; retry++) {
-			err = emmc_read_sector_diag(sec, (uint8_t *)addr + i * SECTOR_SIZE, &d);
+			err = emmc_read_sector_diag(sec, (uint8_t *)addr + done_sec * SECTOR_SIZE, &d);
 			if (err == 0) {
 				break;
 			}
@@ -675,6 +863,7 @@ emmc_strategy_range(struct buf *bp, bool ready, uint64_t base_lba, uint64_t max_
 			}
 			break;
 		}
+		done_sec++;
 	}
 	lck_mtx_unlock(&emmc_lock);
 	if (mapped) {
