@@ -545,12 +545,13 @@ hakios_fb24_handover(void)
 }
 
 extern unsigned long gVirtBase, gPhysBase, gPhysSize;
+extern pmap_paddr_t hakios_reserve_lo, hakios_reserve_hi;
 extern void psci_system_reset(void);
 
 /*
  * Optional lk2nd ramoops console mirror (/chosen/hakios,ramoops-con = { pa, size }).
- * Uses XNU's existing linear Write-Back RAM mapping (gVirtBase + (pa - gPhysBase)) and cleans
- * dirty cache lines to PoC on every newline and on loader_return() so logs survive warm reset.
+ * Uses phystokv() (walks ptov_table, since arm_vm_physmap_slide() shifts physmap above
+ * topOfKernelData) and cleans dirty cache lines to PoC on every newline and loader_return().
  */
 #define HK_RAMOOPS_SIG         0x43474244u /* "DBGC" */
 #define HK_RAMOOPS_HEAD_KEEP   (32u * 1024u)
@@ -661,13 +662,26 @@ hakios_ramoops_init_from_dt(void)
 	if (imem_restart_va == 0) {
 		imem_restart_va = ml_io_map((vm_offset_t)HK_IMEM_BASE, 0x1000u);
 	}
-	ramoops_buf = (struct hk_pram_buf *)(uintptr_t)(gVirtBase + (pa - gPhysBase));
+	vm_offset_t va = phystokv((pmap_paddr_t)pa);
+	if (va == 0) {
+		return;
+	}
+	ramoops_buf = (struct hk_pram_buf *)(uintptr_t)va;
 	ramoops_cap = (uint32_t)(sz - sizeof(struct hk_pram_buf));
 	ramoops_buf->sig = HK_RAMOOPS_SIG;
 	ramoops_buf->offt = 0;
 	ramoops_buf->size = 0;
 	ramoops_len = 0;
 	ramoops_flushed = 0;
+	{
+		char hdr[128];
+		snprintf(hdr, sizeof(hdr), "ramoops: pa=%llx va=%llx res=%llx..%llx\n",
+		    (unsigned long long)pa, (unsigned long long)va,
+		    (unsigned long long)hakios_reserve_lo, (unsigned long long)hakios_reserve_hi);
+		for (const char *p = hdr; *p != 0; p++) {
+			hakios_ramoops_putc(*p);
+		}
+	}
 	/* Replay early lines buffered before init. */
 	for (uint32_t i = 0; i < loader_log_len && i < LOADER_LOG_HEAD; i++) {
 		hakios_ramoops_putc(loader_log[i]);
