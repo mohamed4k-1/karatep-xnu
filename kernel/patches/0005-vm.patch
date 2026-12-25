@@ -22,7 +22,7 @@ diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
  				SHARED_REGION_TRACE_ERROR(
  					("shared_region: %p [%d(%s)] map(%p:'%s'): "
  					"not on process' root volume nor preboot volume\n",
-@@ -2348,6 +2360,76 @@ done:
+@@ -2348,6 +2360,79 @@ done:
  	return kr;
  }
  
