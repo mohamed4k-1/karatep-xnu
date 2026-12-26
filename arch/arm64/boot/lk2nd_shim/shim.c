@@ -1002,7 +1002,7 @@ shim_main(uint64_t fdt_pa, uint64_t shim_pa, uint64_t payload_pa)
 	dt_end(&w);
 
 	dt_begin(&w, "defaults");
-	dt_prop_u32(&w, "kern.vm_compressor", 0);
+	dt_prop_u32(&w, "kern.vm_compressor", 2);
 	/* No effaceable storage: keybagd reads /private/var/keybags/systembag.kb as a plain plist. */
 	dt_prop_u32(&w, "no-effaceable-storage", 1);
 	dt_end(&w);

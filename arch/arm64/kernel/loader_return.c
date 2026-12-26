@@ -113,7 +113,7 @@ static char     loader_log_scratch[LOADER_LOG_RING];
 static uint32_t loader_log_lock;
 static bool     loader_log_lock_broken;
 
-static void loader_log_put_locked(char c);
+static void loader_log_put_locked(char c, bool locked);
 
 /* With interrupts off. true: taken, to be let go of; false: the log is written without it. */
 static bool
@@ -137,7 +137,7 @@ loader_log_lock_take(void)
 		snprintf(note, sizeof(note), "\n[the log's lock was not let go of by MPIDR 0x%x: written without it from now on]\n",
 		    holder != 0 ? holder - 1 : 0);
 		for (const char *c = note; *c != 0; c++) {
-			loader_log_put_locked(*c);
+			loader_log_put_locked(*c, false);
 		}
 	}
 	return false;
@@ -296,7 +296,7 @@ loader_log_putc(char c)
 	daif = __builtin_arm_rsr64("DAIF");
 	__builtin_arm_wsr("DAIFSet", DAIFSC_IRQF | DAIFSC_FIQF);
 	locked = loader_log_lock_take();
-	loader_log_put_locked(c);
+	loader_log_put_locked(c, locked);
 	if (locked) {
 		os_atomic_store(&loader_log_lock, 0, release);
 	}
@@ -320,7 +320,7 @@ loader_log_line(const char *line)
 	locked = loader_log_lock_take();
 	for (; *line != 0; line++) {
 		if (*line != '\r') {
-			loader_log_put_locked(*line);
+			loader_log_put_locked(*line, locked);
 		}
 	}
 	if (locked) {
@@ -571,6 +571,8 @@ static struct hk_pram_buf *ramoops_buf;
 static uint32_t ramoops_cap;
 static uint32_t ramoops_len;
 static uint32_t ramoops_flushed;
+static uint32_t ramoops_busy;
+static uint32_t ramoops_owner;
 static int ramoops_is_io;
 static vm_offset_t imem_restart_va;
 
@@ -599,32 +601,57 @@ hakios_ramoops_flush_all(void)
 }
 
 static void
-hakios_ramoops_putc(char c)
+hakios_ramoops_putc(char c, bool locked)
 {
+	uint32_t me;
+
 	if (ramoops_buf == NULL || ramoops_cap == 0) {
 		return;
 	}
+	if (!locked) {
+		/*
+		 * Avoid racing on ramoops_len or mid-slide data after loader_log_lock breaks
+		 * (or on recursive entry). Once the lock is broken, allow only the first CPU
+		 * to append so concurrent panic/IRQ writers cannot interleave bytes.
+		 */
+		if (os_atomic_load(&ramoops_busy, acquire) != 0) {
+			return;
+		}
+		if (os_atomic_load(&loader_log_lock_broken, relaxed)) {
+			me = (uint32_t)(__builtin_arm_rsr64("MPIDR_EL1") & 0xffffff) + 1;
+			if (!os_atomic_cmpxchg(&ramoops_owner, 0, me, acquire) &&
+			    os_atomic_load(&ramoops_owner, relaxed) != me) {
+				return;
+			}
+		}
+	}
 	if (ramoops_len >= ramoops_cap) {
+		if (!locked) {
+			/* Never slide from an unlocked/recursive context. */
+			return;
+		}
 		static const char note[] = "\n[...dropped...]\n";
 		uint32_t note_len = sizeof(note) - 1;
 		uint32_t keep = HK_RAMOOPS_HEAD_KEEP;
 		uint32_t drop = HK_RAMOOPS_SLIDE_CHUNK;
+		uint32_t next_len;
+
+		os_atomic_store(&ramoops_busy, 1, release);
 		if (keep + drop + note_len >= ramoops_len) {
-			ramoops_len = 0;
+			next_len = 0;
 		} else {
 			uint32_t src = keep + drop;
 			uint32_t dst = keep + note_len;
 			uint32_t remain = ramoops_len - src;
-			for (uint32_t i = 0; i < note_len; i++) {
-				ramoops_buf->data[keep + i] = (uint8_t)note[i];
-			}
-			for (uint32_t i = 0; i < remain; i++) {
-				ramoops_buf->data[dst + i] = ramoops_buf->data[src + i];
-			}
-			ramoops_len = dst + remain;
+
+			__builtin_memmove(ramoops_buf->data + dst, ramoops_buf->data + src, remain);
+			__builtin_memcpy(ramoops_buf->data + keep, note, note_len);
+			next_len = dst + remain;
 		}
-		ramoops_buf->size = ramoops_len;
+		ramoops_len = next_len;
+		ramoops_buf->size = next_len;
 		hakios_ramoops_flush_all();
+		os_atomic_store(&ramoops_busy, 0, release);
 	}
 	ramoops_buf->data[ramoops_len++] = (uint8_t)c;
 	ramoops_buf->size = ramoops_len;
@@ -690,12 +717,12 @@ hakios_ramoops_init_from_dt(void)
 		    (unsigned long long)pa, (unsigned long long)va,
 		    (unsigned long long)hakios_reserve_lo, (unsigned long long)hakios_reserve_hi);
 		for (const char *p = hdr; *p != 0; p++) {
-			hakios_ramoops_putc(*p);
+			hakios_ramoops_putc(*p, true);
 		}
 	}
 	/* Replay early lines buffered before init. */
 	for (uint32_t i = 0; i < loader_log_len && i < LOADER_LOG_HEAD; i++) {
-		hakios_ramoops_putc(loader_log[i]);
+		hakios_ramoops_putc(loader_log[i], true);
 	}
 	hakios_ramoops_flush_all();
 }
@@ -769,10 +796,10 @@ hakios_fb24_init_from_dt(void)
 }
 
 static void
-loader_log_put_locked(char c)
+loader_log_put_locked(char c, bool locked)
 {
 	hakios_fb24_putc(c);
-	hakios_ramoops_putc(c);
+	hakios_ramoops_putc(c, locked);
 	if (!loader_log_linear && !loader_keep_replaying) {
 		loader_keep_char(c);
 	}
