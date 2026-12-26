@@ -47,7 +47,8 @@ static_assert(sizeof(struct minisurf_result) + 20 * sizeof(struct minisurf_plane
 /* IOConnectCallMethod selectors of IOSurfaceRootUserClient (Darwin 16.5) */
 enum {
 	kSurfaceMethodCreate            = 0,
-	kSurfaceMethodLookup2           = 2,    /* iOS 13.7: in 12 bytes (sid, ...); out minisurf_result13 (0xdd0) */
+	kSurfaceMethodLookup2           = 2,    /* iOS 13.7: Lock (in 12B sid/opts; out minisurf_result13 0xdd0) */
+	kSurfaceMethodUnlock13          = 3,    /* iOS 13.7: Unlock (in 12B sid/opts; out 4B seed) */
 	kSurfaceMethodLookup            = 4,
 	kSurfaceMethodSetYCbCrMatrix    = 5,
 	kSurfaceMethodWrapClientImage   = 6,
@@ -2460,6 +2461,45 @@ IOSurfaceRootUserClient::method(uint32_t selector, IOExternalMethodArguments * a
 		ret = ref != NULL ? returnSurface(ref, false, args) : kIOReturnNotFound;
 		IOLockUnlock(gSurfaceLock);
 		return ret;
+	}
+	case kSurfaceMethodUnlock13: {
+		/*
+		 * iOS 13.7 IOSurface.framework calls selector 3 with a 12-byte input
+		 * { sid, options, _ } and expects a 4-byte seed output (client->lockSeed).
+		 * Previously unimplemented, causing backboardd to loop creating 89+ big
+		 * surfaces until Jetsam killed SpringBoard/configd.
+		 */
+		if (args->structureInput == NULL || args->structureInputSize < sizeof(uint32_t)) {
+			return kIOReturnBadArgument;
+		}
+		const uint32_t * w = (const uint32_t *) args->structureInput;
+		uint32_t sid = w[0];
+		uint32_t options = args->structureInputSize >= 8 ? w[1] : 0;
+		uint32_t seed = 0;
+		static uint32_t hk_sel3_log;
+
+		IOLockLock(gSurfaceLock);
+		ref = findRef(sid, false);
+		if (ref != NULL) {
+			struct minisurf_shared * sh = ref->surface->shared();
+			if (!(options & kSurfaceLockReadOnly)) {
+				sh->seed++;
+			}
+			seed = sh->seed;
+		}
+		IOLockUnlock(gSurfaceLock);
+		if (ref == NULL) {
+			return kIOReturnNotFound;
+		}
+		if (args->structureOutput != NULL && args->structureOutputSize >= sizeof(seed)) {
+			memcpy(args->structureOutput, &seed, sizeof(seed));
+			args->structureOutputSize = sizeof(seed);
+		}
+		if (hk_sel3_log < 4) {
+			hk_sel3_log++;
+			IOLog("MiniIOSurface: sel 3 unlock sid=%u opts=%#x seed=%u\n", sid, options, seed);
+		}
+		return kIOReturnSuccess;
 	}
 	case kSurfaceMethodLookup:
 		return methodLookup(args);
