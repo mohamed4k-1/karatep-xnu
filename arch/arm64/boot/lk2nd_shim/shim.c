@@ -1103,7 +1103,7 @@ shim_main(uint64_t fdt_pa, uint64_t shim_pa, uint64_t payload_pa)
 	ba->deviceTreeP = dt_pa - slide;
 	ba->deviceTreeLength = dt_len;
 	if (rd_size != 0) {
-		static const char cmdline_rd[] = "debug=0x8 cpus=8 rd=md0 -v tb24=0 sdhci_msm=1 touchscreen=1 panic_fastboot=1 fbwidth=1242 fbheight=2208 wdt_test=no_user_checkin thid_should_crash=0 launchd_missing_exec_no_panic=1 applog_name=keybagd,containermanagerd,cfprefsd,backboardd,SpringBoard,UserEventAgent";
+		static const char cmdline_rd[] = "debug=0x8 cpus=8 rd=md0 -v tb24=0 sdhci_msm=1 touchscreen=1 panic_fastboot=1 fbwidth=1242 fbheight=2208 wdt_test=no_user_checkin thid_should_crash=0 launchd_missing_exec_no_panic=1 applog_name=backboardd,SpringBoard,SBRendererService";
 		s_memcpy(ba->commandLine, cmdline_rd, sizeof(cmdline_rd));
 	} else {
 		static const char cmdline_no_rd[] = "debug=0x8 cpus=8 -v tb24=0 sdhci_msm=1 panic_fastboot=1";

@@ -47,6 +47,7 @@ static_assert(sizeof(struct minisurf_result) + 20 * sizeof(struct minisurf_plane
 /* IOConnectCallMethod selectors of IOSurfaceRootUserClient (Darwin 16.5) */
 enum {
 	kSurfaceMethodCreate            = 0,
+	kSurfaceMethodRelease13         = 1,    /* iOS 13.7: Release (in 1 scalar sid; 0 out) */
 	kSurfaceMethodLookup2           = 2,    /* iOS 13.7: Lock (in 12B sid/opts; out minisurf_result13 0xdd0) */
 	kSurfaceMethodUnlock13          = 3,    /* iOS 13.7: Unlock (in 12B sid/opts; out 4B seed) */
 	kSurfaceMethodLookup            = 4,
@@ -58,6 +59,8 @@ enum {
 	kSurfaceMethodRemoveValue       = 11,
 	kSurfaceMethodBindAccel         = 12,
 	kSurfaceMethodInit              = 13,
+	kSurfaceMethodIncrementUseCount13 = 14, /* iOS 13.7: IncrementUseCount (in 1 scalar sid; 0 out) */
+	kSurfaceMethodDecrementUseCount13 = 15, /* iOS 13.7: DecrementUseCount (in 1 scalar sid; 0 out) */
 	kSurfaceMethodLog               = 19,
 	kSurfaceMethodSetPurgeable      = 20,
 	kSurfaceMethodSetOwnership      = 21,
@@ -2438,6 +2441,21 @@ IOSurfaceRootUserClient::method(uint32_t selector, IOExternalMethodArguments * a
 		return methodCommPageAddress(args);
 	case kSurfaceMethodCreate:
 		return methodCreate(args);
+	case kSurfaceMethodRelease13:
+		if (args->scalarInputCount < 1) {
+			return kIOReturnBadArgument;
+		}
+		return trapRelease((void *) (uintptr_t) (uint32_t) args->scalarInput[0], NULL, NULL, NULL, NULL, NULL);
+	case kSurfaceMethodIncrementUseCount13:
+		if (args->scalarInputCount < 1) {
+			return kIOReturnBadArgument;
+		}
+		return useCountCommon((uint32_t) args->scalarInput[0], 0, 1);
+	case kSurfaceMethodDecrementUseCount13:
+		if (args->scalarInputCount < 1) {
+			return kIOReturnBadArgument;
+		}
+		return useCountCommon((uint32_t) args->scalarInput[0], 0, -1);
 	case kSurfaceMethodLookup2: {
 		/*
 		 * iOS 13.7 IOSurface.framework calls selector 2 with a 12-byte input

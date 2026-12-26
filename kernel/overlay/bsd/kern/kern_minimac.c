@@ -703,10 +703,10 @@ minimac_policy_init(void)
  *   hkrefuse=a,b        override always-refused list (default: mediaserverd)
  */
 static const char hk_deny_default[] =
-    "mediaserverd,audioclocksyncd,audiomxd,UARPUpdaterServiceLegacyAudio,"
+    "audioclocksyncd,audiomxd,UARPUpdaterServiceLegacyAudio,"
     "bluetoothd,bluetoothuserd,BlueTool,BTLEServer,"
     "wifid,wifip2pd,wifianalyticsd,wifivelocityd,WiFiCloudAssetsClient,"
-    "CommCenter,CommCenterMobileHelper,CommCenterRootHelper,WirelessRadioManagerd,"
+    "WirelessRadioManagerd,"
     "nfcd,carkitd,"
     "suggestd,routined,assistantd,healthd,calaccessd,coreidvd,searchpartyd,"
     "amsaccountsd,amsengagementd,homed,remindd,pipelined,ContextService,geod,"
@@ -718,8 +718,8 @@ static const char hk_deny_default[] =
     "itunescloudd,softwareupdated,announced,voiced,CallHistorySyncHelper,"
     "peopled,sociallayerd,contactsdonationagent,askpermissiond,transparencyd,"
     "awdd,rtcreportingd,aggregated,DumpPanic,watchdogd";
-static const char hk_refuse_default[] = "mediaserverd";
-static char hk_deny_arg[512];
+static const char hk_refuse_default[] = "";
+static char hk_deny_arg[1024];
 static char hk_refuse_arg[256];
 static int hk_deny_state;       /* 0 init, 1 default, 2 boot-arg, 3 off */
 static int hk_refuse_custom;
