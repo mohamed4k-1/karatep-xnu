@@ -117,3 +117,57 @@ jobs:
             xnu-12377-hakios-deps/build.log
             xnu-12377-hakios-deps/exporthdrs.log
           if-no-files-found: ignore
+
+  build-touch-dylib:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          path: hakios
+
+      - name: Install LLVM 20
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q git clang-20 lld-20 llvm-20
+
+      - name: Cache iPhoneOS16.5.sdk
+        uses: actions/cache@v4
+        with:
+          path: |
+            sdks/iPhoneOS16.5.sdk
+          key: hakios-sdk-16.5-v1
+
+      - name: Fetch iPhoneOS16.5.sdk (sparse)
+        run: |
+          if [ ! -d sdks/iPhoneOS16.5.sdk/usr/include ]; then
+            rm -rf sdks
+            git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks sdks
+            git -C sdks sparse-checkout set iPhoneOS16.5.sdk
+          fi
+
+      - name: Build libhakios-touch.dylib (plain arm64, iOS 13.0+)
+        run: |
+          set -euo pipefail
+          L=/usr/lib/llvm-20/bin
+          SDK="$PWD/sdks/iPhoneOS16.5.sdk"
+          "$L/clang" -target arm64-apple-ios13.0 -isysroot "$SDK" \
+            -Ihakios/userland/userland/src \
+            -O2 -Wall -Wextra -Werror -Wno-unused-parameter \
+            -c hakios/userland/userland/src/inject_touch.c -o "$RUNNER_TEMP/inject_touch.o"
+          "$L/ld64.lld" -arch arm64 -platform_version 2 13.0 16.5 \
+            -dylib -install_name /hakios/lib/libhakios-touch.dylib \
+            -syslibroot "$SDK" \
+            -F"$SDK/System/Library/Frameworks" \
+            -framework CoreFoundation -framework IOKit -lSystem \
+            -adhoc_codesign -no_fixup_chains \
+            -o "$RUNNER_TEMP/libhakios-touch.dylib" "$RUNNER_TEMP/inject_touch.o"
+          ls -lh "$RUNNER_TEMP/libhakios-touch.dylib"
+          "$L/llvm-nm" -u "$RUNNER_TEMP/libhakios-touch.dylib" | head -n 40
+
+      - name: Upload libhakios-touch.dylib artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: karatep-touch-dylib
+          path: ${{ runner.temp }}/libhakios-touch.dylib
