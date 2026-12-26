@@ -1965,15 +1965,15 @@ IOMobileFramebuffer::copyPanelRows(uint32_t y0, uint32_t y1) const
 
 		if (dim >= 256) {
 			for (uint32_t x = 0; x < fPanelWidth; x++) {
-				dst[x * 3 + 0] = src[x * 4 + 2];        /* R */
+				dst[x * 3 + 0] = src[x * 4 + 0];        /* B */
 				dst[x * 3 + 1] = src[x * 4 + 1];        /* G */
-				dst[x * 3 + 2] = src[x * 4 + 0];        /* B */
+				dst[x * 3 + 2] = src[x * 4 + 2];        /* R */
 			}
 		} else {
 			for (uint32_t x = 0; x < fPanelWidth; x++) {
-				dst[x * 3 + 0] = (uint8_t) ((src[x * 4 + 2] * dim) >> 8);
+				dst[x * 3 + 0] = (uint8_t) ((src[x * 4 + 0] * dim) >> 8);
 				dst[x * 3 + 1] = (uint8_t) ((src[x * 4 + 1] * dim) >> 8);
-				dst[x * 3 + 2] = (uint8_t) ((src[x * 4 + 0] * dim) >> 8);
+				dst[x * 3 + 2] = (uint8_t) ((src[x * 4 + 2] * dim) >> 8);
 			}
 		}
 	}
