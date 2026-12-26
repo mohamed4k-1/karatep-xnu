@@ -30,10 +30,10 @@ extern void shim_jump_xnu(uint64_t entry_pa, uint64_t boot_args_pa) __attribute_
 #define GICC_OFFSET     0x2000ULL
 #define GICC_SIZE       0x1000ULL
 
-/* Clean DRAM window above TZ/modem/ADSP/FB (all no-map below 0x90600000) */
-#define XNU_PHYS_BASE   0xA0000000ULL
+/* Clean DRAM window above TZ/modem/ADSP/FB (below 0x90600000) and above lk2nd ramoops (0xBFF80000..0xC0000000) */
+#define XNU_PHYS_BASE   0xC0000000ULL
 #define XNU_WIN_DEFAULT 0x40000000ULL   /* 1 GiB fallback */
-#define XNU_WIN_MAX     0x80000000ULL   /* 2 GiB cap (stays cleanly inside 32-bit PA space) */
+#define XNU_WIN_MAX     0x40000000ULL   /* 1 GiB cap (0xC0000000..0x100000000, stays inside 32-bit PA space) */
 #define PANIC_RESERVE   0x00100000ULL
 #define PANIC_LOG_SIZE  0x00080000u
 
@@ -929,7 +929,7 @@ shim_main(uint64_t fdt_pa, uint64_t shim_pa, uint64_t payload_pa)
 	uint8_t zero16[16];
 	s_memset(zero16, 0, sizeof(zero16));
 	s_memset((void *)panic_log_base, 0, PANIC_LOG_SIZE);
-	if (phys_base <= RAMOOPS_BASE && RAMOOPS_BASE + RAMOOPS_SIZE <= phys_base + win_size - PANIC_RESERVE) {
+	{
 		struct pram_buf *rb = (struct pram_buf *)RAMOOPS_CON_BASE;
 		static const char boot_hdr[] = "=== hakios XNU boot (karatep) ===\n";
 		rb->sig = RAMOOPS_SIG;
@@ -969,8 +969,8 @@ shim_main(uint64_t fdt_pa, uint64_t shim_pa, uint64_t payload_pa)
 	dt_prop(&w, "hakios,fb24", fb24_prop, sizeof(fb24_prop));
 	if (phys_base <= RAMOOPS_BASE && RAMOOPS_BASE + RAMOOPS_SIZE <= phys_base + win_size - PANIC_RESERVE) {
 		dt_prop(&w, "hakios,ramoops", ramoops_prop, sizeof(ramoops_prop));
-		dt_prop(&w, "hakios,ramoops-con", ramoops_con_prop, sizeof(ramoops_con_prop));
 	}
+	dt_prop(&w, "hakios,ramoops-con", ramoops_con_prop, sizeof(ramoops_con_prop));
 	dt_prop_u64(&w, "unique-chip-id", 0x004b415241544550ULL);
 	dt_prop_u32(&w, "chip-id", 0x8015);
 	dt_prop_u32(&w, "board-id", 0x06);
@@ -1002,7 +1002,7 @@ shim_main(uint64_t fdt_pa, uint64_t shim_pa, uint64_t payload_pa)
 	dt_end(&w);
 
 	dt_begin(&w, "defaults");
-	dt_prop_u32(&w, "kern.vm_compressor", 2);
+	dt_prop_u32(&w, "kern.vm_compressor", 0);
 	/* No effaceable storage: keybagd reads /private/var/keybags/systembag.kb as a plain plist. */
 	dt_prop_u32(&w, "no-effaceable-storage", 1);
 	dt_end(&w);

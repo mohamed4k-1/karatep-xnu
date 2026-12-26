@@ -571,11 +571,16 @@ static struct hk_pram_buf *ramoops_buf;
 static uint32_t ramoops_cap;
 static uint32_t ramoops_len;
 static uint32_t ramoops_flushed;
+static int ramoops_is_io;
 static vm_offset_t imem_restart_va;
 
 static void
 hakios_ramoops_clean(uintptr_t start, uintptr_t end)
 {
+	if (ramoops_is_io) {
+		__asm__ volatile ("dsb sy" ::: "memory");
+		return;
+	}
 	for (uintptr_t p = start & ~63UL; p < end; p += 64) {
 		__asm__ volatile ("dc cvac, %0" : : "r" (p) : "memory");
 	}
@@ -627,7 +632,9 @@ hakios_ramoops_putc(char c)
 		uintptr_t h = (uintptr_t)ramoops_buf;
 		uintptr_t s = (uintptr_t)ramoops_buf->data + ramoops_flushed;
 		uintptr_t e = (uintptr_t)ramoops_buf->data + ramoops_len;
-		__asm__ volatile ("dc cvac, %0" : : "r" (h) : "memory");
+		if (!ramoops_is_io) {
+			__asm__ volatile ("dc cvac, %0" : : "r" (h) : "memory");
+		}
 		hakios_ramoops_clean(s, e);
 		ramoops_flushed = ramoops_len;
 	}
@@ -656,13 +663,17 @@ hakios_ramoops_init_from_dt(void)
 	if (pa == 0 || sz <= sizeof(struct hk_pram_buf) + 1024u || sz > (16u << 20)) {
 		return;
 	}
-	if (gPhysBase == 0 || pa < gPhysBase || pa + sz > gPhysBase + gPhysSize) {
-		return;
+	vm_offset_t va = 0;
+	if (gPhysBase != 0 && pa >= gPhysBase && pa + sz <= gPhysBase + gPhysSize) {
+		va = phystokv((pmap_paddr_t)pa);
+		ramoops_is_io = 0;
+	} else {
+		va = ml_io_map((vm_offset_t)pa, (vm_size_t)sz);
+		ramoops_is_io = 1;
 	}
 	if (imem_restart_va == 0) {
 		imem_restart_va = ml_io_map((vm_offset_t)HK_IMEM_BASE, 0x1000u);
 	}
-	vm_offset_t va = phystokv((pmap_paddr_t)pa);
 	if (va == 0) {
 		return;
 	}
