@@ -18,10 +18,12 @@
  * -[SBSceneManager _fetchOrCreateApplicationSceneHandleForApplication:withIdentity:orScene:]
  * when application is nil. Returning nil prevents the respring crash.
  */
+#include <dispatch/dispatch.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -40,7 +42,9 @@ typedef id (*autorelease_fn)(id, SEL);
 typedef id (*color_rgba_fn)(Class, SEL, double, double, double, double);
 typedef void (*set_color_fn)(id, SEL, id);
 typedef long (*get_long_fn)(id, SEL);
+typedef unsigned long (*get_ulong_fn)(id, SEL);
 typedef id (*get_id_fn)(id, SEL);
+typedef id (*cls_get_id_fn)(Class, SEL);
 typedef BOOL (*responds_fn)(id, SEL, SEL);
 
 static const char *proc_name = "?";
@@ -52,7 +56,11 @@ static int scene_done;
 static int icons_hits;
 static int wall_fb_called;
 static int wall_cfg_logged_mask;
-static int scene_nil_logged;
+static int wall_orig_type[2] = { -1, -1 };
+static int wall_orig_img[2] = { -1, -1 };
+static int wall_orig_vid[2] = { -1, -1 };
+static int wall_replaced[2];
+static int scene_nil_hits;
 static fallback_fn orig_fallback;
 static wall_cfg_fn orig_wall_cfg;
 static scene_handle_fn orig_scene_handle;
@@ -149,6 +157,112 @@ make_slate_blue_config(long variant)
 	return ((autorelease_fn)objc_msgSend)(cfg, ar_sel);
 }
 
+static long
+collection_count(id obj, const char *getter)
+{
+	SEL resp_sel = sel_registerName("respondsToSelector:");
+	SEL get_sel = sel_registerName(getter);
+	SEL count_sel = sel_registerName("count");
+
+	if (obj == nil || !((responds_fn)objc_msgSend)(obj, resp_sel, get_sel)) {
+		return -1;
+	}
+	id col = ((get_id_fn)objc_msgSend)(obj, get_sel);
+
+	if (col == nil || !((responds_fn)objc_msgSend)(col, resp_sel, count_sel)) {
+		return -1;
+	}
+	return (long)((get_ulong_fn)objc_msgSend)(col, count_sel);
+}
+
+static void
+log_sb_snapshot(void *ctx)
+{
+	int secs = (int)(intptr_t)ctx;
+	SEL resp_sel = sel_registerName("respondsToSelector:");
+	long ws_all = -1;
+	long ws_inst = -1;
+	long model_leaf = -1;
+	long model_leaf_ids = -1;
+	long model_vis_ids = -1;
+	long root_icons = -1;
+
+	Class ws_cls = objc_getClass("LSApplicationWorkspace");
+	SEL def_ws_sel = sel_registerName("defaultWorkspace");
+	if (ws_cls != Nil && class_getClassMethod(ws_cls, def_ws_sel) != NULL) {
+		id ws = ((cls_get_id_fn)objc_msgSend)(ws_cls, def_ws_sel);
+
+		ws_all = collection_count(ws, "allApplications");
+		ws_inst = collection_count(ws, "allInstalledApplications");
+	}
+
+	Class ic_cls = objc_getClass("SBIconController");
+	SEL shared_sel = sel_registerName("sharedInstanceIfExists");
+	if (ic_cls != Nil && class_getClassMethod(ic_cls, shared_sel) != NULL) {
+		id ic = ((cls_get_id_fn)objc_msgSend)(ic_cls, shared_sel);
+
+		if (ic != nil) {
+			SEL model_sel = sel_registerName("model");
+			SEL root_sel = sel_registerName("rootFolder");
+
+			if (((responds_fn)objc_msgSend)(ic, resp_sel, model_sel)) {
+				id model = ((get_id_fn)objc_msgSend)(ic, model_sel);
+
+				model_leaf = collection_count(model, "leafIcons");
+				model_leaf_ids = collection_count(model, "leafIconIdentifiers");
+				model_vis_ids = collection_count(model, "visibleIconIdentifiers");
+			}
+			if (((responds_fn)objc_msgSend)(ic, resp_sel, root_sel)) {
+				id root = ((get_id_fn)objc_msgSend)(ic, root_sel);
+
+				root_icons = collection_count(root, "icons");
+			}
+		}
+	}
+
+	say("hakios: sb13: [%s t=%ds] ls_all=%ld ls_inst=%ld "
+	    "leaf=%ld leaf_ids=%ld vis_ids=%ld root_icons=%ld "
+	    "ci_hits=%d scene_nil=%d\n",
+	    proc_name, secs, ws_all, ws_inst,
+	    model_leaf, model_leaf_ids, model_vis_ids, root_icons,
+	    __atomic_load_n(&icons_hits, __ATOMIC_RELAXED),
+	    __atomic_load_n(&scene_nil_hits, __ATOMIC_RELAXED));
+	say("hakios: sb13: [%s t=%ds] wall lock(type=%d img=%d vid=%d rep=%d) "
+	    "home(type=%d img=%d vid=%d rep=%d) fb_hit=%d\n",
+	    proc_name, secs,
+	    __atomic_load_n(&wall_orig_type[0], __ATOMIC_RELAXED),
+	    __atomic_load_n(&wall_orig_img[0], __ATOMIC_RELAXED),
+	    __atomic_load_n(&wall_orig_vid[0], __ATOMIC_RELAXED),
+	    __atomic_load_n(&wall_replaced[0], __ATOMIC_RELAXED),
+	    __atomic_load_n(&wall_orig_type[1], __ATOMIC_RELAXED),
+	    __atomic_load_n(&wall_orig_img[1], __ATOMIC_RELAXED),
+	    __atomic_load_n(&wall_orig_vid[1], __ATOMIC_RELAXED),
+	    __atomic_load_n(&wall_replaced[1], __ATOMIC_RELAXED),
+	    __atomic_load_n(&wall_fb_called, __ATOMIC_RELAXED));
+}
+
+static void *
+status_thread(void *arg)
+{
+	static const int delays[2] = { 90, 60 };
+	int elapsed = 0;
+
+	for (int i = 0; i < 2; i++) {
+		sleep((unsigned int)delays[i]);
+		elapsed += delays[i];
+		say("hakios: sb13: [%s t=%ds] pid=%d hooks(ic=%d wf=%d wc=%d sc=%d) "
+		    "ci_hits=%d scene_nil=%d\n",
+		    proc_name, elapsed, getpid(),
+		    __atomic_load_n(&icons_done, __ATOMIC_RELAXED),
+		    __atomic_load_n(&wall_done, __ATOMIC_RELAXED),
+		    __atomic_load_n(&wall_cfg_done, __ATOMIC_RELAXED),
+		    __atomic_load_n(&scene_done, __ATOMIC_RELAXED),
+		    __atomic_load_n(&icons_hits, __ATOMIC_RELAXED),
+		    __atomic_load_n(&scene_nil_hits, __ATOMIC_RELAXED));
+	}
+	return NULL;
+}
+
 static BOOL
 hk_canUseCoreImage(id self, SEL _cmd)
 {
@@ -213,6 +327,13 @@ hk_wallpaper_config(id self, SEL _cmd, long variant, unsigned long types, long m
 		}
 	}
 
+	if (variant == 0 || variant == 1) {
+		__atomic_store_n(&wall_orig_type[variant], (int)orig_type, __ATOMIC_RELAXED);
+		__atomic_store_n(&wall_orig_img[variant], has_img, __ATOMIC_RELAXED);
+		__atomic_store_n(&wall_orig_vid[variant], has_vid, __ATOMIC_RELAXED);
+		__atomic_store_n(&wall_replaced[variant], out != cfg ? 1 : 0, __ATOMIC_RELAXED);
+	}
+
 	int bit = (variant >= 0 && variant < 8) ? (1 << variant) : (1 << 8);
 	if ((__atomic_fetch_or(&wall_cfg_logged_mask, bit, __ATOMIC_RELAXED) & bit) == 0) {
 		say("hakios: sb13: wallpaper variant=%ld mode=%ld types=%#lx "
@@ -227,7 +348,7 @@ static id
 hk_fetch_scene_handle(id self, SEL _cmd, id app, id identity, id scene)
 {
 	if (app == nil) {
-		if (__atomic_exchange_n(&scene_nil_logged, 1, __ATOMIC_RELAXED) == 0) {
+		if (__atomic_add_fetch(&scene_nil_hits, 1, __ATOMIC_RELAXED) == 1) {
 			say("hakios: sb13: guarded _fetchOrCreateApplicationSceneHandle "
 			    "(application == nil) -> nil\n");
 		}
@@ -356,6 +477,7 @@ static void
 hakios_sb13_init(void)
 {
 	const char *name = getprogname();
+	pthread_t thread;
 
 	proc_name = (name != NULL && name[0] != '\0') ? name : "?";
 	want_sb = (name != NULL && strcmp(name, "SpringBoard") == 0);
@@ -363,5 +485,14 @@ hakios_sb13_init(void)
 	install_hooks();
 	if (!all_hooks_done()) {
 		_dyld_register_func_for_add_image(on_add_image);
+	}
+	if (pthread_create(&thread, NULL, status_thread, NULL) == 0) {
+		pthread_detach(thread);
+	}
+	if (want_sb) {
+		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 90LL * NSEC_PER_SEC),
+		    dispatch_get_main_queue(), (void *)(intptr_t)90, log_sb_snapshot);
+		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 150LL * NSEC_PER_SEC),
+		    dispatch_get_main_queue(), (void *)(intptr_t)150, log_sb_snapshot);
 	}
 }
