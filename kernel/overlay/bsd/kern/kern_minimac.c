@@ -717,8 +717,8 @@ static const char hk_deny_default[] =
     "watchlistd,sosd,safetyalertsd,nanoregistryd,cloudpaird,nanoprefsyncd,"
     "itunescloudd,softwareupdated,announced,voiced,CallHistorySyncHelper,"
     "peopled,sociallayerd,contactsdonationagent,askpermissiond,transparencyd,"
-    "awdd,rtcreportingd,aggregated,DumpPanic,watchdogd";
-static const char hk_refuse_default[] = "";
+    "awdd,rtcreportingd,aggregated,DumpPanic,watchdogd,fairplayd.H2";
+static const char hk_refuse_default[] = "fairplayd.H2";
 static char hk_deny_arg[1024];
 static char hk_refuse_arg[256];
 static int hk_deny_state;       /* 0 init, 1 default, 2 boot-arg, 3 off */

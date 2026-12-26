@@ -1322,14 +1322,15 @@ hakios_memory_line(char *buf, size_t len)
 
 	MiniIOSurfaceUsage(&surfaces, &surface_bytes);
 	snprintf(buf, len, "memory: free %u, files %u, programs %u, wired %u (%u surfaces %u, ramfs %u), compressor %u "
-	    "(holding %u) MB; available %u, kills below %u (the idle) and %u (anybody)\n",
+	    "(holding %u) MB; available %u, kills below %u (the idle) and %u (anybody); res=%llx..%llx\n",
 	    MB(vm_page_free_count), MB(vm_page_pageable_external_count), MB(vm_page_pageable_internal_count),
 	    MB(vm_page_wire_count), surfaces, (unsigned int)(surface_bytes >> 20),
 	    MB(os_atomic_load(&ramfs_pages_in_use, relaxed)),
 	    MB(VM_PAGE_COMPRESSOR_COUNT), MB(c_segment_pages_compressed),
 	    MB(memorystatus_available_pages),
 	    MB(memorystatus_get_idle_exit_page_shortage_threshold()),
-	    MB(memorystatus_get_critical_page_shortage_threshold()));
+	    MB(memorystatus_get_critical_page_shortage_threshold()),
+	    (unsigned long long)hakios_reserve_lo, (unsigned long long)hakios_reserve_hi);
 #undef MB
 }
 
