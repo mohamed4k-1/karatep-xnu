@@ -147,7 +147,7 @@ jobs:
             git -C sdks sparse-checkout set iPhoneOS16.5.sdk
           fi
 
-      - name: Build libhakios-touch.dylib (plain arm64, iOS 13.0+)
+      - name: Build libhakios-touch.dylib and libhakios-sb13.dylib (plain arm64, iOS 13.0+)
         run: |
           set -euo pipefail
           L=/usr/lib/llvm-20/bin
@@ -163,11 +163,23 @@ jobs:
             -framework CoreFoundation -framework IOKit -lSystem \
             -adhoc_codesign -no_fixup_chains \
             -o "$RUNNER_TEMP/libhakios-touch.dylib" "$RUNNER_TEMP/inject_touch.o"
-          ls -lh "$RUNNER_TEMP/libhakios-touch.dylib"
+          "$L/clang" -target arm64-apple-ios13.0 -isysroot "$SDK" \
+            -O2 -Wall -Wextra -Werror -Wno-unused-parameter \
+            -c hakios/userland/userland/src/inject_sb13.c -o "$RUNNER_TEMP/inject_sb13.o"
+          "$L/ld64.lld" -arch arm64 -platform_version 2 13.0 16.5 \
+            -dylib -install_name /hakios/lib/libhakios-sb13.dylib \
+            -syslibroot "$SDK" \
+            -lobjc -lSystem \
+            -adhoc_codesign -no_fixup_chains \
+            -o "$RUNNER_TEMP/libhakios-sb13.dylib" "$RUNNER_TEMP/inject_sb13.o"
+          ls -lh "$RUNNER_TEMP/libhakios-touch.dylib" "$RUNNER_TEMP/libhakios-sb13.dylib"
           "$L/llvm-nm" -u "$RUNNER_TEMP/libhakios-touch.dylib" | head -n 40
+          "$L/llvm-nm" -u "$RUNNER_TEMP/libhakios-sb13.dylib" | head -n 40
 
-      - name: Upload libhakios-touch.dylib artifact
+      - name: Upload libhakios-touch.dylib and libhakios-sb13.dylib artifact
         uses: actions/upload-artifact@v4
         with:
           name: karatep-touch-dylib
-          path: ${{ runner.temp }}/libhakios-touch.dylib
+          path: |
+            ${{ runner.temp }}/libhakios-touch.dylib
+            ${{ runner.temp }}/libhakios-sb13.dylib
