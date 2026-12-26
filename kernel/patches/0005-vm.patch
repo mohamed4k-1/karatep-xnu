@@ -289,7 +289,172 @@ diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
 diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
 --- a/osfmk/vm/vm_shared_region.c
 +++ b/osfmk/vm/vm_shared_region.c
-@@ -3331,7 +3331,7 @@ vm_shared_region_slide_page_v3(
+@@ -68,6 +68,8 @@
+ #include <vm/memory_object_internal.h>
+ #include <vm/vm_protos_internal.h>
+ #include <vm/vm_object_internal.h>
++#include <vm/vm_page_internal.h>
++#include <pexpert/pexpert.h>
+ 
+ #include <machine/commpage.h>
+ #include <machine/cpu_capabilities.h>
+@@ -1947,6 +1949,146 @@ vm_shared_region_map_file_final(
+  * It will return KERN_SUCCESS if the mappings were successfully established
+  * or if they were already established identically by another process.
+  */
++/*
++ * hakios: boot-arg cigl_stub=1 replaces CoreImage's
++ * +[CIContext(Internal) internalContextWithEAGLContext:options:] prologue
++ * (unslid 0x181cf501c) with "mov x0, #0; ret" in a private copy-on-write page
++ * mapped RX inside the shared region before it is sealed.
++ */
++static void
++vm_shared_region_apply_cigl_stub(
++	vm_shared_region_t shared_region,
++	vm_map_t           sr_map,
++	mach_vm_offset_t   sfm_min_address,
++	mach_vm_offset_t   sfm_max_address)
++{
++	const mach_vm_offset_t unslid_va = 0x181cf501cULL;
++	const uint32_t orig_w0 = 0xd10283ffU; /* sub sp, sp, #0xa0 */
++	const uint32_t orig_w1 = 0xa9046ffcU; /* stp x28, x27, [sp, #0x40] */
++	uint32_t enable = 0;
++
++	if (!PE_parse_boot_argn("cigl_stub", &enable, sizeof(enable)) || enable == 0) {
++		return;
++	}
++	if (shared_region->sr_cpu_type != CPU_TYPE_ARM64 || shared_region->sr_driverkit ||
++	    shared_region->sr_base_address != SHARED_REGION_BASE_ARM64) {
++		return;
++	}
++
++	vm_map_size_t page_sz = VM_MAP_PAGE_SIZE(sr_map);
++	vm_map_offset_t page_mask = VM_MAP_PAGE_MASK(sr_map);
++	mach_vm_offset_t target_va = unslid_va + (mach_vm_offset_t)shared_region->sr_slide;
++	mach_vm_offset_t page_va = target_va & ~(mach_vm_offset_t)page_mask;
++	mach_vm_offset_t page_off = target_va & (mach_vm_offset_t)page_mask;
++
++	if (page_sz < PAGE_SIZE || (page_sz % PAGE_SIZE) != 0 ||
++	    page_off + 2 * sizeof(uint32_t) > page_sz ||
++	    page_va < sfm_min_address || page_va + page_sz > sfm_max_address) {
++		printf("cigl_stub: target 0x%llx outside 0x%llx..0x%llx, skipped\n",
++		    (unsigned long long)target_va,
++		    (unsigned long long)sfm_min_address,
++		    (unsigned long long)sfm_max_address);
++		return;
++	}
++
++	vm_object_t object = vm_object_allocate(page_sz, sr_map->serial_id);
++	if (object == VM_OBJECT_NULL) {
++		printf("cigl_stub: vm_object_allocate failed\n");
++		return;
++	}
++
++	vm_map_offset_t kaddr = 0;
++	vm_map_kernel_flags_t vmk_flags = VM_MAP_KERNEL_FLAGS_ANYWHERE();
++	vmk_flags.vmkf_no_copy_on_read = 1;
++	vmk_flags.vmkf_range_id = KMEM_RANGE_ID_DATA_SHARED;
++
++	kern_return_t kr = vm_map_enter(kernel_map,
++	    &kaddr,
++	    page_sz,
++	    0,
++	    vmk_flags,
++	    object,
++	    0,
++	    FALSE,
++	    VM_PROT_READ | VM_PROT_WRITE,
++	    VM_PROT_READ | VM_PROT_WRITE,
++	    VM_INHERIT_NONE);
++	if (kr != KERN_SUCCESS) {
++		printf("cigl_stub: kernel vm_map_enter failed kr=0x%x\n", kr);
++		vm_object_deallocate(object);
++		return;
++	}
++
++	/* Keep object alive after removing the temporary kernel mapping. */
++	vm_object_reference(object);
++	bzero((void *)(uintptr_t)kaddr, (size_t)page_sz);
++
++	int err = copyin((user_addr_t)page_va, (void *)(uintptr_t)kaddr, (size_t)page_sz);
++	if (err != 0) {
++		printf("cigl_stub: copyin(0x%llx) failed err=%d\n",
++		    (unsigned long long)page_va, err);
++		vm_map_remove(kernel_map, kaddr, kaddr + page_sz);
++		vm_object_deallocate(object);
++		return;
++	}
++
++	uint32_t *insns = (uint32_t *)(uintptr_t)(kaddr + page_off);
++	if (insns[0] != orig_w0 || insns[1] != orig_w1) {
++		printf("cigl_stub: prologue mismatch at 0x%llx (got %08x %08x), skipped\n",
++		    (unsigned long long)target_va, insns[0], insns[1]);
++		vm_map_remove(kernel_map, kaddr, kaddr + page_sz);
++		vm_object_deallocate(object);
++		return;
++	}
++
++	insns[0] = 0xd2800000U; /* mov x0, #0 */
++	insns[1] = 0xd65f03c0U; /* ret */
++
++	vm_object_lock(object);
++	for (vm_object_offset_t off = 0; off < page_sz; off += PAGE_SIZE) {
++		vm_page_t m = vm_page_lookup(object, off);
++		if (m != VM_PAGE_NULL) {
++			pmap_sync_page_data_phys(VM_PAGE_GET_PHYS_PAGE(m));
++			m->vmp_dirty = TRUE;
++			m->vmp_wpmapped = FALSE;
++			VMP_CS_SET_VALIDATED(m, PAGE_SIZE, 0, TRUE);
++			VMP_CS_SET_TAINTED(m, PAGE_SIZE, 0, FALSE);
++			VMP_CS_SET_NX(m, PAGE_SIZE, 0, FALSE);
++		}
++	}
++	vm_object_unlock(object);
++
++	vm_map_remove(kernel_map, kaddr, kaddr + page_sz);
++
++	vm_map_offset_t target_address = page_va - shared_region->sr_base_address;
++	vmk_flags = VM_MAP_KERNEL_FLAGS_FIXED(.vmf_overwrite = true);
++	vmk_flags.vmkf_overwrite_immutable = true;
++	vmk_flags.vmkf_no_copy_on_read = 1;
++	vmk_flags.vmf_permanent = shared_region_make_permanent(shared_region,
++	    VM_PROT_READ | VM_PROT_EXECUTE);
++
++	kr = vm_map_enter(sr_map,
++	    &target_address,
++	    page_sz,
++	    0,
++	    vmk_flags,
++	    object,
++	    0,
++	    FALSE,
++	    VM_PROT_READ | VM_PROT_EXECUTE,
++	    VM_PROT_READ | VM_PROT_EXECUTE,
++	    VM_INHERIT_DEFAULT);
++	if (kr != KERN_SUCCESS) {
++		printf("cigl_stub: SR vm_map_enter failed kr=0x%x\n", kr);
++		vm_object_deallocate(object);
++		return;
++	}
++	printf("cigl_stub: patched CoreImage at 0x%llx (slide 0x%x, pg %llu)\n",
++	    (unsigned long long)target_va,
++	    shared_region->sr_slide,
++	    (unsigned long long)page_sz);
++}
++
+ __attribute__((noinline))
+ kern_return_t
+ vm_shared_region_map_file(
+@@ -2075,6 +2217,8 @@ vm_shared_region_map_file(
+ 
+ 	assert(kr == KERN_SUCCESS);
+ 
++	vm_shared_region_apply_cigl_stub(shared_region, sr_map, sfm_min_address, sfm_max_address);
++
+ 	/* adjust the map's "lowest_unnestable_start" */
+ 	lowest_unnestable_addr &= ~(pmap_shared_region_size_min(sr_map->pmap) - 1);
+ 	if (lowest_unnestable_addr != sr_map->lowest_unnestable_start) {
+@@ -3331,7 +3475,7 @@ vm_shared_region_slide_page_v3(
  				discriminator = __builtin_ptrauth_blend_discriminator((void*)(((uintptr_t)uservaddr) + pageOffset), discriminator);
  			}
  
@@ -298,7 +463,7 @@ diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
  #if CONFIG_SPTM
  				pmap_batch_sign_user_ptr(rebaseLocation, (void *)value, key, discriminator, jop_key);
  #else /* CONFIG_SPTM */
-@@ -3345,6 +3345,9 @@ vm_shared_region_slide_page_v3(
+@@ -3345,6 +3489,9 @@ vm_shared_region_slide_page_v3(
  			} else {
  				memcpy(rebaseLocation, &value, sizeof(value));
  			}
@@ -308,7 +473,7 @@ diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
  #endif /* __has_feature(ptrauth_calls) */
  		} else {
  			// The new value for a rebase is the low 51-bits of the threaded value plus the slide.
-@@ -3550,7 +3553,7 @@ vm_shared_region_slide_page_v5(
+@@ -3550,7 +3697,7 @@ vm_shared_region_slide_page_v5(
  				discriminator = __builtin_ptrauth_blend_discriminator((void*)(((uintptr_t)uservaddr) + pageOffset), discriminator);
  			}
  
@@ -317,7 +482,7 @@ diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
  #if CONFIG_SPTM
  				pmap_batch_sign_user_ptr(rebaseLocation, (void *)value, key, discriminator, jop_key);
  #else /* CONFIG_SPTM */
-@@ -3564,6 +3567,9 @@ vm_shared_region_slide_page_v5(
+@@ -3564,6 +3711,9 @@ vm_shared_region_slide_page_v5(
  			} else {
  				memcpy(rebaseLocation, &value, sizeof(value));
  			}
