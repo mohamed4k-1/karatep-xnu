@@ -1,16 +1,22 @@
 /*
- * libhakios-sb13.dylib: minimal IconServices and SpringBoard wallpaper
+ * libhakios-sb13.dylib: minimal IconServices, wallpaper, and scene-handle
  * compatibility shims for plain-arm64 iOS 13.7 on karatep (MSM8937).
  *
  * Under cigl_stub=1, CoreImage GL contexts return nil. IconServices drops icon
  * layers whenever -[ISCompositor canUseCoreImage] is YES because
- * createCGImage:fromRect: returns NULL; forcing NO selects the CoreGraphics
+ * createCGImage:fromRect: yields NULL; forcing NO selects the CoreGraphics
  * drawLayer:resourceProvider:inContext: fallback directly.
  *
- * /Library/Wallpaper/DefaultWallpapers.plist also lacks an iPhone10,6 entry,
- * so SpringBoardFoundation falls back to blackColor. Replacing that color on
- * the returned SBFWallpaperConfiguration gives a visible non-black background
- * without needing HEIC decoding.
+ * Wallpapers~iphone.plist maps iPhone10,6 to Live wallpaper 1010, so
+ * SBFWallpaperConfigurationManager bypasses fallbackWallpaperConfigurationForVarient:
+ * and returns a non-nil configuration whose media fails to render. Intercepting
+ * wallpaperConfigurationForVariant:includingValuesForTypes:wallpaperMode: logs
+ * the original type and supplies a slate-blue type:4 configuration instead.
+ *
+ * Swiping into Today/Spotlight triggers repeated Spotlight launch failures
+ * (pid -1), which hits an assertion in
+ * -[SBSceneManager _fetchOrCreateApplicationSceneHandleForApplication:withIdentity:orScene:]
+ * when application is nil. Returning nil prevents the respring crash.
  */
 #include <fcntl.h>
 #include <mach-o/dyld.h>
@@ -26,16 +32,30 @@
 #include <unistd.h>
 
 typedef id (*fallback_fn)(id, SEL, long);
+typedef id (*wall_cfg_fn)(id, SEL, long, unsigned long, long);
+typedef id (*scene_handle_fn)(id, SEL, id, id, id);
+typedef id (*alloc_fn)(Class, SEL);
+typedef id (*init_wall_fn)(id, SEL, long, long);
+typedef id (*autorelease_fn)(id, SEL);
 typedef id (*color_rgba_fn)(Class, SEL, double, double, double, double);
 typedef void (*set_color_fn)(id, SEL, id);
+typedef long (*get_long_fn)(id, SEL);
+typedef id (*get_id_fn)(id, SEL);
 typedef BOOL (*responds_fn)(id, SEL, SEL);
 
-static bool want_wall;
+static const char *proc_name = "?";
+static bool want_sb;
 static int icons_done;
 static int wall_done;
-static int icons_called;
-static int wall_called;
+static int wall_cfg_done;
+static int scene_done;
+static int icons_hits;
+static int wall_fb_called;
+static int wall_cfg_logged_mask;
+static int scene_nil_logged;
 static fallback_fn orig_fallback;
+static wall_cfg_fn orig_wall_cfg;
+static scene_handle_fn orig_scene_handle;
 
 static int
 say_out(void)
@@ -77,11 +97,66 @@ say(const char *format, ...)
 	write(say_out(), line, (size_t)n);
 }
 
+static id
+make_slate_blue_color(void)
+{
+	Class color_cls = objc_getClass("UIColor");
+	SEL rgba_sel = sel_registerName("colorWithRed:green:blue:alpha:");
+
+	if (color_cls == Nil || class_getClassMethod(color_cls, rgba_sel) == NULL) {
+		return nil;
+	}
+	return ((color_rgba_fn)objc_msgSend)(color_cls, rgba_sel, 0.08, 0.20, 0.42, 1.0);
+}
+
+static void
+apply_slate_blue_color(id cfg)
+{
+	SEL set_sel = sel_registerName("setWallpaperColor:");
+	SEL resp_sel = sel_registerName("respondsToSelector:");
+
+	if (cfg == nil || !((responds_fn)objc_msgSend)(cfg, resp_sel, set_sel)) {
+		return;
+	}
+	id color = make_slate_blue_color();
+
+	if (color != nil) {
+		((set_color_fn)objc_msgSend)(cfg, set_sel, color);
+	}
+}
+
+static id
+make_slate_blue_config(long variant)
+{
+	Class cfg_cls = objc_getClass("SBFWallpaperConfiguration");
+	SEL alloc_sel = sel_registerName("alloc");
+	SEL init_sel = sel_registerName("initWithVariant:type:");
+	SEL ar_sel = sel_registerName("autorelease");
+
+	if (cfg_cls == Nil || class_getInstanceMethod(cfg_cls, init_sel) == NULL) {
+		return nil;
+	}
+	id cfg = ((alloc_fn)objc_msgSend)(cfg_cls, alloc_sel);
+
+	if (cfg == nil) {
+		return nil;
+	}
+	cfg = ((init_wall_fn)objc_msgSend)(cfg, init_sel, variant, 4);
+	if (cfg == nil) {
+		return nil;
+	}
+	apply_slate_blue_color(cfg);
+	return ((autorelease_fn)objc_msgSend)(cfg, ar_sel);
+}
+
 static BOOL
 hk_canUseCoreImage(id self, SEL _cmd)
 {
-	if (__atomic_exchange_n(&icons_called, 1, __ATOMIC_RELAXED) == 0) {
-		say("hakios: sb13: -[ISCompositor canUseCoreImage] called -> NO\n");
+	int hit = __atomic_add_fetch(&icons_hits, 1, __ATOMIC_RELAXED);
+
+	if (hit == 1 || hit == 10 || hit == 50 || hit == 100 || hit == 500) {
+		say("hakios: sb13: [%s] -[ISCompositor canUseCoreImage] hit #%d -> NO\n",
+		    proc_name, hit);
 	}
 	return NO;
 }
@@ -93,27 +168,87 @@ hk_fallback_wallpaper(id self, SEL _cmd, long variant)
 	id cfg = orig != NULL ? orig(self, _cmd, variant) : nil;
 
 	if (cfg != nil) {
-		Class color_cls = objc_getClass("UIColor");
-		SEL rgba_sel = sel_registerName("colorWithRed:green:blue:alpha:");
-		SEL set_sel = sel_registerName("setWallpaperColor:");
-		SEL resp_sel = sel_registerName("respondsToSelector:");
-
-		if (color_cls != Nil &&
-		    class_getClassMethod(color_cls, rgba_sel) != NULL &&
-		    ((responds_fn)objc_msgSend)(cfg, resp_sel, set_sel)) {
-			id color = ((color_rgba_fn)objc_msgSend)(color_cls, rgba_sel,
-			    0.08, 0.20, 0.42, 1.0);
-
-			if (color != nil) {
-				((set_color_fn)objc_msgSend)(cfg, set_sel, color);
-				if (__atomic_exchange_n(&wall_called, 1, __ATOMIC_RELAXED) == 0) {
-					say("hakios: sb13: fallback wallpaper variant %ld -> slate blue\n",
-					    variant);
-				}
-			}
+		apply_slate_blue_color(cfg);
+		if (__atomic_exchange_n(&wall_fb_called, 1, __ATOMIC_RELAXED) == 0) {
+			say("hakios: sb13: fallback wallpaper variant %ld -> slate blue\n",
+			    variant);
 		}
 	}
 	return cfg;
+}
+
+static id
+hk_wallpaper_config(id self, SEL _cmd, long variant, unsigned long types, long mode)
+{
+	wall_cfg_fn orig = __atomic_load_n(&orig_wall_cfg, __ATOMIC_ACQUIRE);
+	id cfg = orig != NULL ? orig(self, _cmd, variant, types, mode) : nil;
+	SEL resp_sel = sel_registerName("respondsToSelector:");
+	SEL type_sel = sel_registerName("wallpaperType");
+	SEL img_sel = sel_registerName("wallpaperImage");
+	SEL vid_sel = sel_registerName("videoURL");
+	long orig_type = -1;
+	int has_img = 0;
+	int has_vid = 0;
+
+	if (cfg != nil) {
+		if (((responds_fn)objc_msgSend)(cfg, resp_sel, type_sel)) {
+			orig_type = ((get_long_fn)objc_msgSend)(cfg, type_sel);
+		}
+		if (((responds_fn)objc_msgSend)(cfg, resp_sel, img_sel)) {
+			has_img = (((get_id_fn)objc_msgSend)(cfg, img_sel) != nil);
+		}
+		if (((responds_fn)objc_msgSend)(cfg, resp_sel, vid_sel)) {
+			has_vid = (((get_id_fn)objc_msgSend)(cfg, vid_sel) != nil);
+		}
+	}
+
+	bool replace = (cfg == nil || !has_img || orig_type != 4);
+	id out = cfg;
+
+	if (replace) {
+		id blue = make_slate_blue_config(variant);
+
+		if (blue != nil) {
+			out = blue;
+		}
+	}
+
+	int bit = (variant >= 0 && variant < 8) ? (1 << variant) : (1 << 8);
+	if ((__atomic_fetch_or(&wall_cfg_logged_mask, bit, __ATOMIC_RELAXED) & bit) == 0) {
+		say("hakios: sb13: wallpaper variant=%ld mode=%ld types=%#lx "
+		    "orig=%s type=%ld img=%d vid=%d -> %s\n",
+		    variant, mode, types, cfg != nil ? "ok" : "nil", orig_type,
+		    has_img, has_vid, out != cfg ? "slate-blue(type4)" : "kept");
+	}
+	return out;
+}
+
+static id
+hk_fetch_scene_handle(id self, SEL _cmd, id app, id identity, id scene)
+{
+	if (app == nil) {
+		if (__atomic_exchange_n(&scene_nil_logged, 1, __ATOMIC_RELAXED) == 0) {
+			say("hakios: sb13: guarded _fetchOrCreateApplicationSceneHandle "
+			    "(application == nil) -> nil\n");
+		}
+		return nil;
+	}
+	scene_handle_fn orig = __atomic_load_n(&orig_scene_handle, __ATOMIC_ACQUIRE);
+	return orig != NULL ? orig(self, _cmd, app, identity, scene) : nil;
+}
+
+static bool
+all_hooks_done(void)
+{
+	if (__atomic_load_n(&icons_done, __ATOMIC_ACQUIRE) == 0) {
+		return false;
+	}
+	if (!want_sb) {
+		return true;
+	}
+	return __atomic_load_n(&wall_done, __ATOMIC_ACQUIRE) != 0 &&
+	    __atomic_load_n(&wall_cfg_done, __ATOMIC_ACQUIRE) != 0 &&
+	    __atomic_load_n(&scene_done, __ATOMIC_ACQUIRE) != 0;
 }
 
 static void
@@ -130,29 +265,78 @@ install_hooks(void)
 			    __atomic_compare_exchange_n(&icons_done, &expected, 1, false,
 			    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
 				method_setImplementation(m, (IMP)hk_canUseCoreImage);
-				say("hakios: sb13: swizzled -[ISCompositor canUseCoreImage] -> NO\n");
+				say("hakios: sb13: [%s] swizzled -[ISCompositor canUseCoreImage] -> NO\n",
+				    proc_name);
 			}
 		}
 	}
 
-	if (want_wall && __atomic_load_n(&wall_done, __ATOMIC_ACQUIRE) == 0) {
+	if (!want_sb) {
+		return;
+	}
+
+	if (__atomic_load_n(&wall_done, __ATOMIC_ACQUIRE) == 0 ||
+	    __atomic_load_n(&wall_cfg_done, __ATOMIC_ACQUIRE) == 0) {
 		Class cls = objc_getClass("SBFWallpaperConfigurationManager");
 
 		if (cls != Nil) {
-			/* iOS 13.7 spells the selector with "Varient". */
-			Method m = class_getInstanceMethod(cls,
-			    sel_registerName("fallbackWallpaperConfigurationForVarient:"));
+			if (__atomic_load_n(&wall_done, __ATOMIC_ACQUIRE) == 0) {
+				/* iOS 13.7 spells the selector with "Varient". */
+				Method m = class_getInstanceMethod(cls,
+				    sel_registerName("fallbackWallpaperConfigurationForVarient:"));
+				int expected = 0;
+
+				if (m != NULL &&
+				    __atomic_compare_exchange_n(&wall_done, &expected, 1, false,
+				    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+					__atomic_store_n(&orig_fallback,
+					    (fallback_fn)method_getImplementation(m),
+					    __ATOMIC_RELEASE);
+					method_setImplementation(m, (IMP)hk_fallback_wallpaper);
+					say("hakios: sb13: [%s] swizzled "
+					    "fallbackWallpaperConfigurationForVarient: -> slate blue\n",
+					    proc_name);
+				}
+			}
+
+			if (__atomic_load_n(&wall_cfg_done, __ATOMIC_ACQUIRE) == 0) {
+				Method m = class_getInstanceMethod(cls, sel_registerName(
+				    "wallpaperConfigurationForVariant:includingValuesForTypes:wallpaperMode:"));
+				int expected = 0;
+
+				if (m != NULL &&
+				    __atomic_compare_exchange_n(&wall_cfg_done, &expected, 1, false,
+				    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+					__atomic_store_n(&orig_wall_cfg,
+					    (wall_cfg_fn)method_getImplementation(m),
+					    __ATOMIC_RELEASE);
+					method_setImplementation(m, (IMP)hk_wallpaper_config);
+					say("hakios: sb13: [%s] swizzled "
+					    "wallpaperConfigurationForVariant:includingValuesForTypes:wallpaperMode:\n",
+					    proc_name);
+				}
+			}
+		}
+	}
+
+	if (__atomic_load_n(&scene_done, __ATOMIC_ACQUIRE) == 0) {
+		Class cls = objc_getClass("SBSceneManager");
+
+		if (cls != Nil) {
+			Method m = class_getInstanceMethod(cls, sel_registerName(
+			    "_fetchOrCreateApplicationSceneHandleForApplication:withIdentity:orScene:"));
 			int expected = 0;
 
 			if (m != NULL &&
-			    __atomic_compare_exchange_n(&wall_done, &expected, 1, false,
+			    __atomic_compare_exchange_n(&scene_done, &expected, 1, false,
 			    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-				__atomic_store_n(&orig_fallback,
-				    (fallback_fn)method_getImplementation(m), __ATOMIC_RELEASE);
-				method_setImplementation(m, (IMP)hk_fallback_wallpaper);
-				say("hakios: sb13: swizzled "
-				    "-[SBFWallpaperConfigurationManager "
-				    "fallbackWallpaperConfigurationForVarient:] -> slate blue\n");
+				__atomic_store_n(&orig_scene_handle,
+				    (scene_handle_fn)method_getImplementation(m),
+				    __ATOMIC_RELEASE);
+				method_setImplementation(m, (IMP)hk_fetch_scene_handle);
+				say("hakios: sb13: [%s] swizzled "
+				    "-[SBSceneManager _fetchOrCreateApplicationSceneHandle...]\n",
+				    proc_name);
 			}
 		}
 	}
@@ -161,8 +345,7 @@ install_hooks(void)
 static void
 on_add_image(const struct mach_header *mh, intptr_t vmaddr_slide)
 {
-	if (__atomic_load_n(&icons_done, __ATOMIC_ACQUIRE) != 0 &&
-	    (!want_wall || __atomic_load_n(&wall_done, __ATOMIC_ACQUIRE) != 0)) {
+	if (all_hooks_done()) {
 		return;
 	}
 	install_hooks();
@@ -174,11 +357,11 @@ hakios_sb13_init(void)
 {
 	const char *name = getprogname();
 
-	want_wall = (name != NULL && strcmp(name, "SpringBoard") == 0);
-	say("hakios: sb13: loaded into %s (pid %d)\n", name ? name : "?", getpid());
+	proc_name = (name != NULL && name[0] != '\0') ? name : "?";
+	want_sb = (name != NULL && strcmp(name, "SpringBoard") == 0);
+	say("hakios: sb13: loaded into %s (pid %d)\n", proc_name, getpid());
 	install_hooks();
-	if (__atomic_load_n(&icons_done, __ATOMIC_ACQUIRE) == 0 ||
-	    (want_wall && __atomic_load_n(&wall_done, __ATOMIC_ACQUIRE) == 0)) {
+	if (!all_hooks_done()) {
 		_dyld_register_func_for_add_image(on_add_image);
 	}
 }
