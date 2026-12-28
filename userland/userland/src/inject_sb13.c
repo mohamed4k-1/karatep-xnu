@@ -643,6 +643,8 @@ hk_id_err_occurred(id self, SEL _cmd, id err)
 	}
 }
 
+static long collection_count(id obj, const char *getter);
+
 static BOOL
 hk_id_perform_gather(id self, SEL _cmd, id *err_out)
 {
