@@ -66,6 +66,12 @@ typedef unsigned long (*get_ulong_fn)(id, SEL);
 typedef BOOL (*get_bool_fn)(id, SEL);
 typedef void (*void_fn)(id, SEL);
 typedef id (*real_path_fn)(id, SEL, id, id);
+typedef struct {
+	double width;
+	double height;
+} hk_cgsize;
+typedef id (*cui_icon_fn)(id, SEL, id, double, long, unsigned long,
+    long, long, long, long, hk_cgsize, id);
 typedef id (*get_id_fn)(id, SEL);
 typedef id (*get_id_for_key_fn)(id, SEL, id);
 typedef const char *(*get_cstr_fn)(id, SEL);
@@ -133,6 +139,7 @@ static bool want_mi;
 static bool want_lsd;
 static bool want_installd;
 static int icons_done;
+static int cui_done;
 static int mi_done;
 static int wall_done;
 static int wall_cfg_done;
@@ -153,6 +160,10 @@ static int b4u_done;
 static int rescan_sys_done;
 static int rp_done;
 static int icons_hits;
+static int cui_hits;
+static int cui_fixed;
+static unsigned long cui_orig_st;
+static unsigned long cui_new_st;
 static int mi_hits;
 static int wall_fb_called;
 static int wall_cfg_logged_mask;
@@ -180,6 +191,7 @@ static fs_perf_scan_fn orig_fs_perf_scan;
 static bundle_for_url_fn orig_bundle_for_url;
 static void_fn orig_rescan_sys;
 static real_path_fn orig_real_path_if_child;
+static cui_icon_fn orig_cui_icon;
 static pthread_mutex_t cs_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t stat_lock = PTHREAD_MUTEX_INITIALIZER;
 static int cs_event_count;
@@ -1636,16 +1648,21 @@ status_thread(void *arg)
 	for (int i = 0; i < 2; i++) {
 		sleep((unsigned int)delays[i]);
 		elapsed += delays[i];
-		say("hakios: sb13: [%s t=%ds] pid=%d hooks(ic=%d mi=%d wf=%d wc=%d sc=%d ri=%d) "
-		    "ci_hits=%d mi_hits=%d scene_nil=%d\n",
+		say("hakios: sb13: [%s t=%ds] pid=%d hooks(ic=%d cu=%d mi=%d wf=%d wc=%d sc=%d ri=%d) "
+		    "ci_hits=%d cu_hits=%d cu_fix=%d(%lu->%lu) mi_hits=%d scene_nil=%d\n",
 		    proc_name, elapsed, getpid(),
 		    __atomic_load_n(&icons_done, __ATOMIC_RELAXED),
+		    __atomic_load_n(&cui_done, __ATOMIC_RELAXED),
 		    __atomic_load_n(&mi_done, __ATOMIC_RELAXED),
 		    __atomic_load_n(&wall_done, __ATOMIC_RELAXED),
 		    __atomic_load_n(&wall_cfg_done, __ATOMIC_RELAXED),
 		    __atomic_load_n(&scene_done, __ATOMIC_RELAXED),
 		    __atomic_load_n(&replace_done, __ATOMIC_RELAXED),
 		    __atomic_load_n(&icons_hits, __ATOMIC_RELAXED),
+		    __atomic_load_n(&cui_hits, __ATOMIC_RELAXED),
+		    __atomic_load_n(&cui_fixed, __ATOMIC_RELAXED),
+		    __atomic_load_n(&cui_orig_st, __ATOMIC_RELAXED),
+		    __atomic_load_n(&cui_new_st, __ATOMIC_RELAXED),
 		    __atomic_load_n(&mi_hits, __ATOMIC_RELAXED),
 		    __atomic_load_n(&scene_nil_hits, __ATOMIC_RELAXED));
 	}
@@ -1687,6 +1704,62 @@ hk_system_apps_dir(id self, SEL _cmd)
 	}
 	get_id_fn orig = __atomic_load_n(&orig_sys_apps_dir, __ATOMIC_ACQUIRE);
 	return orig != NULL ? orig(self, _cmd) : nil;
+}
+
+static bool
+is_known_cui_subtype(unsigned long st)
+{
+	switch (st) {
+	case 0:
+	case 163:
+	case 320:
+	case 340:
+	case 384:
+	case 390:
+	case 568:
+	case 569:
+	case 570:
+	case 720:
+	case 1792:
+	case 2224:
+	case 2388:
+	case 2436:
+	case 2688:
+	case 2732:
+	case 3840:
+	case 32401:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static id
+hk_cui_icon_image(id self, SEL _cmd, id name, double scale, long idiom,
+    unsigned long subtype, long gamut, long ldir, long sc_h, long sc_v,
+    hk_cgsize size, id appearance)
+{
+	cui_icon_fn orig = __atomic_load_n(&orig_cui_icon, __ATOMIC_ACQUIRE);
+	unsigned long use_st = subtype;
+	int hit = __atomic_add_fetch(&cui_hits, 1, __ATOMIC_RELAXED);
+
+	if (!is_known_cui_subtype(subtype)) {
+		use_st = (subtype == 2208) ? 570 : 0;
+		if (__atomic_add_fetch(&cui_fixed, 1, __ATOMIC_RELAXED) == 1) {
+			__atomic_store_n(&cui_orig_st, subtype, __ATOMIC_RELAXED);
+			__atomic_store_n(&cui_new_st, use_st, __ATOMIC_RELAXED);
+			say("hakios: sb13: [%s] CUICatalog unknown deviceSubtype %lu -> %lu "
+			    "(idiom=%ld scale=%.1f)\n",
+			    proc_name, subtype, use_st, idiom, scale);
+		}
+	} else if (hit == 1) {
+		say("hakios: sb13: [%s] CUICatalog iconImageWithName subtype=%lu "
+		    "(idiom=%ld scale=%.1f)\n",
+		    proc_name, subtype, idiom, scale);
+	}
+	return orig != NULL ?
+	    orig(self, _cmd, name, scale, idiom, use_st, gamut, ldir, sc_h, sc_v,
+		size, appearance) : nil;
 }
 
 static BOOL
@@ -1787,7 +1860,9 @@ hk_fetch_scene_handle(id self, SEL _cmd, id app, id identity, id scene)
 static bool
 all_hooks_done(void)
 {
-	if (want_icons && __atomic_load_n(&icons_done, __ATOMIC_ACQUIRE) == 0) {
+	if (want_icons &&
+	    (__atomic_load_n(&icons_done, __ATOMIC_ACQUIRE) == 0 ||
+	    __atomic_load_n(&cui_done, __ATOMIC_ACQUIRE) == 0)) {
 		return false;
 	}
 	if (want_mi && __atomic_load_n(&mi_done, __ATOMIC_ACQUIRE) == 0) {
@@ -1859,6 +1934,29 @@ install_hooks(void)
 			    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
 				method_setImplementation(m, (IMP)hk_canUseCoreImage);
 				say("hakios: sb13: [%s] swizzled -[ISCompositor canUseCoreImage] -> NO\n",
+				    proc_name);
+			}
+		}
+	}
+
+	if (want_icons && __atomic_load_n(&cui_done, __ATOMIC_ACQUIRE) == 0) {
+		Class cls = objc_getClass("CUICatalog");
+
+		if (cls != Nil) {
+			Method m = class_getInstanceMethod(cls, sel_registerName(
+			    "iconImageWithName:scaleFactor:deviceIdiom:deviceSubtype:"
+			    "displayGamut:layoutDirection:sizeClassHorizontal:"
+			    "sizeClassVertical:desiredSize:appearanceName:"));
+			int expected = 0;
+
+			if (m != NULL &&
+			    __atomic_compare_exchange_n(&cui_done, &expected, 1, false,
+			    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+				__atomic_store_n(&orig_cui_icon,
+				    (cui_icon_fn)method_getImplementation(m),
+				    __ATOMIC_RELEASE);
+				method_setImplementation(m, (IMP)hk_cui_icon_image);
+				say("hakios: sb13: [%s] swizzled -[CUICatalog iconImageWithName:...]\n",
 				    proc_name);
 			}
 		}
