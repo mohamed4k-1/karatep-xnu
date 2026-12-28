@@ -24,6 +24,7 @@
  * returning the real directory path lets MobileInstallation discover system
  * apps.
  */
+#include <dirent.h>
 #include <dispatch/dispatch.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -52,6 +53,9 @@ typedef void (*enum_apps_fn)(id, SEL, id, id);
 typedef void (*enum_dict_fn)(id, SEL, id, id);
 typedef void (*del_done_fn)(id, SEL, id);
 typedef unsigned int (*reg_record_fn)(id, SEL, void *, id *);
+typedef BOOL (*fs_scan_dir_fn)(id, SEL, id, id *);
+typedef BOOL (*fs_perf_scan_fn)(id, SEL, id *);
+typedef id (*bundle_for_url_fn)(Class, SEL, id, id *);
 typedef id (*alloc_fn)(Class, SEL);
 typedef id (*init_wall_fn)(id, SEL, long, long);
 typedef id (*autorelease_fn)(id, SEL);
@@ -69,6 +73,21 @@ typedef BOOL (*responds_fn)(id, SEL, SEL);
 
 #define MAX_CS_EVENTS 8
 #define MAX_LOG_ERRS 5
+#define MAX_SCAN_DIRS 16
+
+struct scan_dir_rec {
+	int from_swz;
+	int ret_ok;
+	int readdir_tot;
+	int readdir_dir;
+	int readdir_lnk;
+	int readdir_unk;
+	int opendir_err;
+	int apps_ok;
+	int apps_fail;
+	char path[160];
+	char err[96];
+};
 
 struct err_rec {
 	char tag[24];
@@ -125,6 +144,9 @@ static int id_enum_done;
 static int lsd_rx_done;
 static int lsd_done_done;
 static int lsd_reg_done;
+static int fs_dir_done;
+static int fs_perf_done;
+static int b4u_done;
 static int icons_hits;
 static int mi_hits;
 static int wall_fb_called;
@@ -148,6 +170,9 @@ static enum_apps_fn orig_enum_apps;
 static enum_dict_fn orig_lsd_rx;
 static del_done_fn orig_lsd_done;
 static reg_record_fn orig_lsd_reg;
+static fs_scan_dir_fn orig_fs_scan_dir;
+static fs_perf_scan_fn orig_fs_perf_scan;
+static bundle_for_url_fn orig_bundle_for_url;
 static pthread_mutex_t cs_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t stat_lock = PTHREAD_MUTEX_INITIALIZER;
 static int cs_event_count;
@@ -197,6 +222,19 @@ static struct err_rec lsd_errs[MAX_LOG_ERRS];
 
 /* per-app tracking: 0=Preferences, 1=Safari, 2=Camera */
 static struct track_rec trk[3];
+
+/* c88: MIFilesystemScanner directory & bundleForURL tracking */
+static int fs_perf_calls;
+static int fs_perf_ok;
+static int fs_perf_fail;
+static unsigned long fs_perf_opts;
+static int scan_dir_count;
+static int scan_dir_total;
+static struct scan_dir_rec scan_dirs[MAX_SCAN_DIRS];
+static int b4u_ok;
+static int b4u_fail;
+static int b4u_err_cnt;
+static struct err_rec b4u_errs[3];
 
 static int
 say_out(void)
@@ -753,6 +791,132 @@ hk_id_enum_apps(id self, SEL _cmd, id opts, id completion)
 	}
 }
 
+static BOOL
+hk_fs_perf_scan(id self, SEL _cmd, id *err_out)
+{
+	fs_perf_scan_fn orig = __atomic_load_n(&orig_fs_perf_scan, __ATOMIC_ACQUIRE);
+	SEL resp_sel = sel_registerName("respondsToSelector:");
+	SEL opts_sel = sel_registerName("options");
+	unsigned long opts = 0;
+	id local_err = nil;
+
+	if (((responds_fn)objc_msgSend)(self, resp_sel, opts_sel)) {
+		opts = ((get_ulong_fn)objc_msgSend)(self, opts_sel);
+	}
+	BOOL ok = orig != NULL ? orig(self, _cmd, &local_err) : NO;
+
+	if (err_out != NULL) {
+		*err_out = local_err;
+	}
+	pthread_mutex_lock(&stat_lock);
+	fs_perf_calls++;
+	fs_perf_opts = opts;
+	if (ok) {
+		fs_perf_ok++;
+	} else {
+		fs_perf_fail++;
+		record_err_locked(id_errs, &id_err_cnt, "fsScan", "-", local_err);
+	}
+	pthread_mutex_unlock(&stat_lock);
+	return ok;
+}
+
+static BOOL
+hk_fs_scan_dir(id self, SEL _cmd, id dir_url, id *err_out)
+{
+	fs_scan_dir_fn orig = __atomic_load_n(&orig_fs_scan_dir, __ATOMIC_ACQUIRE);
+	const char *path = url_to_cpath(dir_url);
+	int ok_before, fail_before;
+	id local_err = nil;
+
+	pthread_mutex_lock(&stat_lock);
+	ok_before = id_scan_ok;
+	fail_before = id_scan_fail;
+	pthread_mutex_unlock(&stat_lock);
+
+	BOOL ok = orig != NULL ? orig(self, _cmd, dir_url, &local_err) : NO;
+
+	if (err_out != NULL) {
+		*err_out = local_err;
+	}
+
+	struct scan_dir_rec rec;
+
+	memset(&rec, 0, sizeof(rec));
+	rec.ret_ok = ok ? 1 : 0;
+	snprintf(rec.path, sizeof(rec.path), "%s", path != NULL ? path : "(nil)");
+	rec.from_swz = (path != NULL &&
+	    strcmp(path, "/private/preboot/Cryptexes/OS/Applications") == 0) ? 1 : 0;
+	if (path != NULL && path[0] != '\0') {
+		errno = 0;
+		DIR *d = opendir(path);
+
+		if (d != NULL) {
+			struct dirent *de;
+
+			while ((de = readdir(d)) != NULL) {
+				if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) {
+					continue;
+				}
+				rec.readdir_tot++;
+				if (de->d_type == DT_DIR) {
+					rec.readdir_dir++;
+				} else if (de->d_type == DT_LNK) {
+					rec.readdir_lnk++;
+				} else if (de->d_type == DT_UNKNOWN) {
+					rec.readdir_unk++;
+				}
+			}
+			closedir(d);
+		} else {
+			rec.opendir_err = errno;
+		}
+	}
+	if (local_err != nil) {
+		char dom[40], desc[120];
+		long code = 0;
+
+		extract_err_short(local_err, dom, sizeof(dom), &code, desc, sizeof(desc));
+		snprintf(rec.err, sizeof(rec.err), "%s:%ld %.48s", dom, code, desc);
+	}
+
+	pthread_mutex_lock(&stat_lock);
+	rec.apps_ok = id_scan_ok - ok_before;
+	rec.apps_fail = id_scan_fail - fail_before;
+	scan_dir_total++;
+	if (scan_dir_count < MAX_SCAN_DIRS) {
+		scan_dirs[scan_dir_count++] = rec;
+	}
+	pthread_mutex_unlock(&stat_lock);
+	return ok;
+}
+
+static id
+hk_bundle_for_url(Class self, SEL _cmd, id url, id *err_out)
+{
+	bundle_for_url_fn orig = __atomic_load_n(&orig_bundle_for_url, __ATOMIC_ACQUIRE);
+	id local_err = nil;
+	id b = orig != NULL ? orig(self, _cmd, url, &local_err) : nil;
+
+	if (err_out != NULL) {
+		*err_out = local_err;
+	}
+	pthread_mutex_lock(&stat_lock);
+	if (b != nil) {
+		b4u_ok++;
+	} else {
+		b4u_fail++;
+		if (b4u_err_cnt < 3) {
+			const char *p = url_to_cpath(url);
+
+			record_err_locked(b4u_errs, &b4u_err_cnt, "b4u",
+			    p != NULL ? p : "?", local_err);
+		}
+	}
+	pthread_mutex_unlock(&stat_lock);
+	return b;
+}
+
 static void
 hk_lsd_rx(id self, SEL _cmd, id dict, id err)
 {
@@ -888,10 +1052,14 @@ static void
 log_installd_report(void)
 {
 	struct err_rec errs[MAX_LOG_ERRS];
+	struct err_rec berrs[3];
+	struct scan_dir_rec sdirs[MAX_SCAN_DIRS];
 	struct track_rec tcopy[3];
 	long sets[8];
+	unsigned long fopts;
 	int ec, en, go, gf, so, sf, sao, saf, spo, spf, ecb;
 	int sto, stf, sta, stp, stoth;
+	int fpc, fpo, fpf, sdc, sdt, bo, bf, bec;
 
 	pthread_mutex_lock(&stat_lock);
 	en = id_enum_calls;
@@ -913,9 +1081,20 @@ log_installd_report(void)
 	ec = id_err_cnt;
 	memcpy(errs, id_errs, (size_t)ec * sizeof(errs[0]));
 	memcpy(tcopy, trk, sizeof(tcopy));
+	fpc = fs_perf_calls;
+	fpo = fs_perf_ok;
+	fpf = fs_perf_fail;
+	fopts = fs_perf_opts;
+	sdc = scan_dir_count;
+	sdt = scan_dir_total;
+	memcpy(sdirs, scan_dirs, (size_t)sdc * sizeof(sdirs[0]));
+	bo = b4u_ok;
+	bf = b4u_fail;
+	bec = b4u_err_cnt;
+	memcpy(berrs, b4u_errs, (size_t)bec * sizeof(berrs[0]));
 	pthread_mutex_unlock(&stat_lock);
 
-	say("hakios: sb13: [installd t=150s] hooks(sc1=%d sc2=%d ec=%d g=%d ld=%d en=%d) "
+	say("hakios: sb13: [installd t=150s] hooks(sc1=%d sc2=%d ec=%d g=%d ld=%d en=%d fd=%d fp=%d b4=%d) "
 	    "enum=%d gather=%d/%d sets(cs=%ld sys=%ld usr=%ld int=%ld pk=%ld vpn=%ld fw=%ld ph=%ld)\n",
 	    __atomic_load_n(&id_scan1_done, __ATOMIC_RELAXED),
 	    __atomic_load_n(&id_scan2_done, __ATOMIC_RELAXED),
@@ -923,8 +1102,27 @@ log_installd_report(void)
 	    __atomic_load_n(&id_gather_done, __ATOMIC_RELAXED),
 	    __atomic_load_n(&id_lsdict_done, __ATOMIC_RELAXED),
 	    __atomic_load_n(&id_enum_done, __ATOMIC_RELAXED),
+	    __atomic_load_n(&fs_dir_done, __ATOMIC_RELAXED),
+	    __atomic_load_n(&fs_perf_done, __ATOMIC_RELAXED),
+	    __atomic_load_n(&b4u_done, __ATOMIC_RELAXED),
 	    en, go, gf,
 	    sets[0], sets[1], sets[2], sets[3], sets[4], sets[5], sets[6], sets[7]);
+	say("hakios: sb13: [installd t=150s] fs_perf(calls=%d ok=%d/%d opts=%#lx) "
+	    "b4u(ok=%d fail=%d) dirs=%d/%d\n",
+	    fpc, fpo, fpf, fopts, bo, bf, sdc, sdt);
+	for (int i = 0; i < sdc; i++) {
+		const struct scan_dir_rec *d = &sdirs[i];
+
+		say("hakios: sb13: [installd t=150s] dir#%d swz=%d ok=%d "
+		    "rd(tot=%d dir=%d lnk=%d unk=%d e=%d) apps=%d/%d path=[%s] err=[%s]\n",
+		    i + 1, d->from_swz, d->ret_ok,
+		    d->readdir_tot, d->readdir_dir, d->readdir_lnk, d->readdir_unk,
+		    d->opendir_err, d->apps_ok, d->apps_fail, d->path, d->err);
+	}
+	for (int i = 0; i < bec; i++) {
+		say("hakios: sb13: [installd t=150s] b4u_err#%d who=[%s] %s:%ld [%s]\n",
+		    i + 1, berrs[i].who, berrs[i].dom, berrs[i].code, berrs[i].desc);
+	}
 	say("hakios: sb13: [installd t=150s] scan(ok=%d fail=%d app=%d/%d pk=%d/%d) err_cb=%d "
 	    "sent(ok=%d fail=%d app=%d appex=%d oth=%d)\n",
 	    so, sf, sao, saf, spo, spf, ecb, sto, stf, sta, stp, stoth);
@@ -1451,7 +1649,10 @@ all_hooks_done(void)
 	    __atomic_load_n(&id_erroc_done, __ATOMIC_ACQUIRE) == 0 ||
 	    __atomic_load_n(&id_gather_done, __ATOMIC_ACQUIRE) == 0 ||
 	    __atomic_load_n(&id_lsdict_done, __ATOMIC_ACQUIRE) == 0 ||
-	    __atomic_load_n(&id_enum_done, __ATOMIC_ACQUIRE) == 0)) {
+	    __atomic_load_n(&id_enum_done, __ATOMIC_ACQUIRE) == 0 ||
+	    __atomic_load_n(&fs_dir_done, __ATOMIC_ACQUIRE) == 0 ||
+	    __atomic_load_n(&fs_perf_done, __ATOMIC_ACQUIRE) == 0 ||
+	    __atomic_load_n(&b4u_done, __ATOMIC_ACQUIRE) == 0)) {
 		return false;
 	}
 	if (!want_sb) {
@@ -1685,6 +1886,61 @@ install_hooks(void)
 					    (enum_apps_fn)method_getImplementation(m),
 					    __ATOMIC_RELEASE);
 					method_setImplementation(m, (IMP)hk_id_enum_apps);
+				}
+			}
+		}
+
+		if (__atomic_load_n(&fs_dir_done, __ATOMIC_ACQUIRE) == 0 ||
+		    __atomic_load_n(&fs_perf_done, __ATOMIC_ACQUIRE) == 0) {
+			Class fcls = objc_getClass("MIFilesystemScanner");
+
+			if (fcls != Nil) {
+				if (__atomic_load_n(&fs_dir_done, __ATOMIC_ACQUIRE) == 0) {
+					Method m = class_getInstanceMethod(fcls,
+					    sel_registerName("_scanAppsDirectory:withError:"));
+					int expected = 0;
+
+					if (m != NULL &&
+					    __atomic_compare_exchange_n(&fs_dir_done, &expected, 1, false,
+					    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+						__atomic_store_n(&orig_fs_scan_dir,
+						    (fs_scan_dir_fn)method_getImplementation(m),
+						    __ATOMIC_RELEASE);
+						method_setImplementation(m, (IMP)hk_fs_scan_dir);
+					}
+				}
+				if (__atomic_load_n(&fs_perf_done, __ATOMIC_ACQUIRE) == 0) {
+					Method m = class_getInstanceMethod(fcls,
+					    sel_registerName("performScanWithError:"));
+					int expected = 0;
+
+					if (m != NULL &&
+					    __atomic_compare_exchange_n(&fs_perf_done, &expected, 1, false,
+					    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+						__atomic_store_n(&orig_fs_perf_scan,
+						    (fs_perf_scan_fn)method_getImplementation(m),
+						    __ATOMIC_RELEASE);
+						method_setImplementation(m, (IMP)hk_fs_perf_scan);
+					}
+				}
+			}
+		}
+
+		if (__atomic_load_n(&b4u_done, __ATOMIC_ACQUIRE) == 0) {
+			Class bcls = objc_getClass("MIExecutableBundle");
+
+			if (bcls != Nil) {
+				Method m = class_getClassMethod(bcls,
+				    sel_registerName("bundleForURL:error:"));
+				int expected = 0;
+
+				if (m != NULL &&
+				    __atomic_compare_exchange_n(&b4u_done, &expected, 1, false,
+				    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+					__atomic_store_n(&orig_bundle_for_url,
+					    (bundle_for_url_fn)method_getImplementation(m),
+					    __ATOMIC_RELEASE);
+					method_setImplementation(m, (IMP)hk_bundle_for_url);
 				}
 			}
 		}
