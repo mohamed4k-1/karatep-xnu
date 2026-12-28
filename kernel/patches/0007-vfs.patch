@@ -507,7 +507,91 @@ diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
 diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
 --- a/bsd/vfs/vfs_syscalls.c
 +++ b/bsd/vfs/vfs_syscalls.c
-@@ -14427,6 +14427,16 @@ fsgetpath_extended(user_addr_t buf, user_size_t bufsize, user_addr_t user_fsid,
+@@ -9517,6 +9517,33 @@ rename_submounts_callback(mount_t mp, vo
+  * Rename files.  Source and destination must either both be directories,
+  * or both not be directories.  If target is a directory, it must be empty.
+  */
++/* hakios: case-insensitive match for "csstore" in rename logging */
++static int
++hakios_has_csstore(const char *s)
++{
++	static const char pat[] = "csstore";
++	size_t i, j;
++
++	if (s == NULL) {
++		return 0;
++	}
++	for (i = 0; s[i] != '\0'; i++) {
++		for (j = 0; pat[j] != '\0'; j++) {
++			char c = s[i + j];
++			if (c >= 'A' && c <= 'Z') {
++				c = (char)(c - 'A' + 'a');
++			}
++			if (c != pat[j]) {
++				break;
++			}
++		}
++		if (pat[j] == '\0') {
++			return 1;
++		}
++	}
++	return 0;
++}
++
+ /* ARGSUSED */
+ static int
+ renameat_internal(vfs_context_t ctx, int fromfd, user_addr_t from,
+@@ -10339,6 +10366,49 @@ out1:
+ 		goto retry;
+ 	}
+ 
++	/* hakios: log rename calls touching any csstore path (logging only) */
++	{
++		extern void loader_log_line(const char *line);
++		char *fbuf = NULL, *tbuf = NULL;
++		size_t flen = 0, tlen = 0;
++		int ferr = 0, terr = 0;
++
++		GET_PATH(fbuf);
++		GET_PATH(tbuf);
++		fbuf[0] = '\0';
++		tbuf[0] = '\0';
++		if (UIO_SEG_IS_USER_SPACE(segflg)) {
++			ferr = copyinstr(from, fbuf, MAXPATHLEN, &flen);
++			terr = copyinstr(to, tbuf, MAXPATHLEN, &tlen);
++		} else {
++			ferr = (from != 0) ? copystr((void *)from, fbuf, MAXPATHLEN, &flen) : EFAULT;
++			terr = (to != 0) ? copystr((void *)to, tbuf, MAXPATHLEN, &tlen) : EFAULT;
++		}
++		fbuf[MAXPATHLEN - 1] = '\0';
++		tbuf[MAXPATHLEN - 1] = '\0';
++		if (ferr != 0 && ferr != ENAMETOOLONG) {
++			fbuf[0] = '\0';
++		}
++		if (terr != 0 && terr != ENAMETOOLONG) {
++			tbuf[0] = '\0';
++		}
++		if (hakios_has_csstore(fbuf) || hakios_has_csstore(tbuf)) {
++			char pname[32];
++			char *line = NULL;
++
++			pname[0] = '\0';
++			proc_selfname(pname, sizeof(pname));
++			GET_PATH(line);
++			snprintf(line, MAXPATHLEN,
++			    "hakios: rename %s[%d] uflags=%#x flags=%#x errno=%d from=[%s] to=[%s]\n",
++			    pname, proc_selfpid(), uflags, (unsigned int)flags, error, fbuf, tbuf);
++			loader_log_line(line);
++			RELEASE_PATH(line);
++		}
++		RELEASE_PATH(tbuf);
++		RELEASE_PATH(fbuf);
++	}
++
+ 	kfree_type(typeof(*__rename_data), __rename_data);
+ 	return error;
+ }
+@@ -14427,6 +14497,16 @@ fsgetpath_extended(user_addr_t buf, user
  	int error;
  
  	if (options & ~(FSOPT_NOFIRMLINKPATH | FSOPT_ISREALFSID)) {
@@ -524,7 +608,7 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  		return EINVAL;
  	}
  
-@@ -14456,6 +14466,19 @@ fsgetpath_extended(user_addr_t buf, user_size_t bufsize, user_addr_t user_fsid,
+@@ -14456,6 +14536,19 @@ fsgetpath_extended(user_addr_t buf, user
  
  	*retval = (user_ssize_t)length; /* may be superseded by error */
  out:
