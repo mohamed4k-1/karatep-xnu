@@ -63,6 +63,9 @@ typedef id (*color_rgba_fn)(Class, SEL, double, double, double, double);
 typedef void (*set_color_fn)(id, SEL, id);
 typedef long (*get_long_fn)(id, SEL);
 typedef unsigned long (*get_ulong_fn)(id, SEL);
+typedef BOOL (*get_bool_fn)(id, SEL);
+typedef void (*void_fn)(id, SEL);
+typedef id (*real_path_fn)(id, SEL, id, id);
 typedef id (*get_id_fn)(id, SEL);
 typedef id (*get_id_for_key_fn)(id, SEL, id);
 typedef const char *(*get_cstr_fn)(id, SEL);
@@ -147,6 +150,8 @@ static int lsd_reg_done;
 static int fs_dir_done;
 static int fs_perf_done;
 static int b4u_done;
+static int rescan_sys_done;
+static int rp_done;
 static int icons_hits;
 static int mi_hits;
 static int wall_fb_called;
@@ -173,6 +178,8 @@ static reg_record_fn orig_lsd_reg;
 static fs_scan_dir_fn orig_fs_scan_dir;
 static fs_perf_scan_fn orig_fs_perf_scan;
 static bundle_for_url_fn orig_bundle_for_url;
+static void_fn orig_rescan_sys;
+static real_path_fn orig_real_path_if_child;
 static pthread_mutex_t cs_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t stat_lock = PTHREAD_MUTEX_INITIALIZER;
 static int cs_event_count;
@@ -235,6 +242,20 @@ static int b4u_ok;
 static int b4u_fail;
 static int b4u_err_cnt;
 static struct err_rec b4u_errs[3];
+
+/* c88: reScanSystemApps observation (void method; log-only) */
+static int id_gather_calls;
+static int rescan_hook_at_gather = -1;
+static int rescan_in_gather;
+static int rescan_in_gather_calls;
+static int rescan_sys_calls;
+
+/* c89: MIFileManager realPathForURL:ifChildOfURL: /private/preboot rewrite */
+static int rp_rw_calls;
+static int rp_rw_ok;
+static int rp_rw_fail;
+static int rp_fail_cnt;
+static char rp_fails[3][160];
 
 static int
 say_out(void)
@@ -682,13 +703,130 @@ hk_id_err_occurred(id self, SEL _cmd, id err)
 }
 
 static long collection_count(id obj, const char *getter);
+static void install_hooks(void);
+
+static void
+hk_rescan_sys_apps(id self, SEL _cmd)
+{
+	void_fn orig = __atomic_load_n(&orig_rescan_sys, __ATOMIC_ACQUIRE);
+	int call_no;
+	int in_g;
+
+	pthread_mutex_lock(&stat_lock);
+	call_no = ++rescan_sys_calls;
+	in_g = rescan_in_gather > 0 ? 1 : 0;
+	if (in_g) {
+		rescan_in_gather_calls++;
+	}
+	pthread_mutex_unlock(&stat_lock);
+	if (call_no <= 4) {
+		say("hakios: sb13: [%s] reScanSystemApps #%d (void) in_gather=%d\n",
+		    proc_name, call_no, in_g);
+	}
+	if (orig != NULL) {
+		orig(self, _cmd);
+	}
+}
+
+static id
+rewrite_apps_url(id url, bool *rewritten_out)
+{
+	static const char pfx[] = "/private/preboot/Cryptexes/OS/Applications";
+	const size_t pfx_len = sizeof(pfx) - 1;
+	const char *p = url_to_cpath(url);
+
+	if (rewritten_out != NULL) {
+		*rewritten_out = false;
+	}
+	if (p == NULL || strncmp(p, pfx, pfx_len) != 0 ||
+	    (p[pfx_len] != '/' && p[pfx_len] != '\0')) {
+		return url;
+	}
+	Class str_cls = objc_getClass("NSString");
+	Class url_cls = objc_getClass("NSURL");
+	SEL str_sel = sel_registerName("stringWithUTF8String:");
+	SEL url_sel = sel_registerName("fileURLWithPath:isDirectory:");
+	SEL resp_sel = sel_registerName("respondsToSelector:");
+	SEL has_dir_sel = sel_registerName("hasDirectoryPath");
+	char buf[1024];
+	int n = snprintf(buf, sizeof(buf), "/Applications%s", p + pfx_len);
+
+	if (n <= 0 || n >= (int)sizeof(buf) || str_cls == Nil || url_cls == Nil ||
+	    class_getClassMethod(str_cls, str_sel) == NULL ||
+	    class_getClassMethod(url_cls, url_sel) == NULL) {
+		return url;
+	}
+	id ns_path = ((str_utf8_fn)objc_msgSend)(str_cls, str_sel, buf);
+
+	if (ns_path == nil) {
+		return url;
+	}
+	BOOL is_dir = ((responds_fn)objc_msgSend)(url, resp_sel, has_dir_sel) ?
+	    ((get_bool_fn)objc_msgSend)(url, has_dir_sel) : NO;
+	id out = ((file_url_fn)objc_msgSend)(url_cls, url_sel, ns_path, is_dir);
+
+	if (out != nil) {
+		if (rewritten_out != NULL) {
+			*rewritten_out = true;
+		}
+		return out;
+	}
+	return url;
+}
+
+static id
+hk_real_path_if_child(id self, SEL _cmd, id url, id base_url)
+{
+	real_path_fn orig = __atomic_load_n(&orig_real_path_if_child, __ATOMIC_ACQUIRE);
+	bool rw_u = false;
+	bool rw_b = false;
+	id u = rewrite_apps_url(url, &rw_u);
+	id b = rewrite_apps_url(base_url, &rw_b);
+	id res = orig != NULL ? orig(self, _cmd, u, b) : nil;
+
+	if (rw_u || rw_b) {
+		pthread_mutex_lock(&stat_lock);
+		rp_rw_calls++;
+		if (res != nil) {
+			rp_rw_ok++;
+		} else {
+			rp_rw_fail++;
+			if (rp_fail_cnt < 3) {
+				const char *p = url_to_cpath(url);
+
+				snprintf(rp_fails[rp_fail_cnt++], sizeof(rp_fails[0]),
+				    "%s", p != NULL ? p : "(nil)");
+			}
+		}
+		pthread_mutex_unlock(&stat_lock);
+	}
+	return res;
+}
 
 static BOOL
 hk_id_perform_gather(id self, SEL _cmd, id *err_out)
 {
 	perform_gather_fn orig = __atomic_load_n(&orig_perform_gather, __ATOMIC_ACQUIRE);
 	id local_err = nil;
+	int hook_before;
+
+	if (__atomic_load_n(&rescan_sys_done, __ATOMIC_ACQUIRE) == 0) {
+		install_hooks();
+	}
+	hook_before = __atomic_load_n(&rescan_sys_done, __ATOMIC_ACQUIRE) != 0 ? 1 : 0;
+	pthread_mutex_lock(&stat_lock);
+	if (id_gather_calls == 0) {
+		rescan_hook_at_gather = hook_before;
+	}
+	id_gather_calls++;
+	rescan_in_gather++;
+	pthread_mutex_unlock(&stat_lock);
+
 	BOOL ok = orig != NULL ? orig(self, _cmd, &local_err) : NO;
+
+	pthread_mutex_lock(&stat_lock);
+	rescan_in_gather--;
+	pthread_mutex_unlock(&stat_lock);
 
 	if (err_out != NULL) {
 		*err_out = local_err;
@@ -1060,6 +1198,9 @@ log_installd_report(void)
 	int ec, en, go, gf, so, sf, sao, saf, spo, spf, ecb;
 	int sto, stf, sta, stp, stoth;
 	int fpc, fpo, fpf, sdc, sdt, bo, bf, bec;
+	int rshg, rsigc, rsc;
+	int rpc, rpo, rpf, rpfc;
+	char rpfs[3][160];
 
 	pthread_mutex_lock(&stat_lock);
 	en = id_enum_calls;
@@ -1092,9 +1233,17 @@ log_installd_report(void)
 	bf = b4u_fail;
 	bec = b4u_err_cnt;
 	memcpy(berrs, b4u_errs, (size_t)bec * sizeof(berrs[0]));
+	rshg = rescan_hook_at_gather;
+	rsigc = rescan_in_gather_calls;
+	rsc = rescan_sys_calls;
+	rpc = rp_rw_calls;
+	rpo = rp_rw_ok;
+	rpf = rp_rw_fail;
+	rpfc = rp_fail_cnt;
+	memcpy(rpfs, rp_fails, (size_t)rpfc * sizeof(rpfs[0]));
 	pthread_mutex_unlock(&stat_lock);
 
-	say("hakios: sb13: [installd t=150s] hooks(sc1=%d sc2=%d ec=%d g=%d ld=%d en=%d fd=%d fp=%d b4=%d) "
+	say("hakios: sb13: [installd t=150s] hooks(sc1=%d sc2=%d ec=%d g=%d ld=%d en=%d fd=%d fp=%d b4=%d rs=%d rp=%d) "
 	    "enum=%d gather=%d/%d sets(cs=%ld sys=%ld usr=%ld int=%ld pk=%ld vpn=%ld fw=%ld ph=%ld)\n",
 	    __atomic_load_n(&id_scan1_done, __ATOMIC_RELAXED),
 	    __atomic_load_n(&id_scan2_done, __ATOMIC_RELAXED),
@@ -1105,8 +1254,16 @@ log_installd_report(void)
 	    __atomic_load_n(&fs_dir_done, __ATOMIC_RELAXED),
 	    __atomic_load_n(&fs_perf_done, __ATOMIC_RELAXED),
 	    __atomic_load_n(&b4u_done, __ATOMIC_RELAXED),
+	    __atomic_load_n(&rescan_sys_done, __ATOMIC_RELAXED),
+	    __atomic_load_n(&rp_done, __ATOMIC_RELAXED),
 	    en, go, gf,
 	    sets[0], sets[1], sets[2], sets[3], sets[4], sets[5], sets[6], sets[7]);
+	say("hakios: sb13: [installd t=150s] rescan_sys(hook=%d before_g=%d calls=%d in_g=%d void=1) rp_rw(calls=%d ok=%d fail=%d)\n",
+	    __atomic_load_n(&rescan_sys_done, __ATOMIC_RELAXED),
+	    rshg, rsc, rsigc, rpc, rpo, rpf);
+	for (int i = 0; i < rpfc; i++) {
+		say("hakios: sb13: [installd t=150s] rp_fail#%d [%s]\n", i + 1, rpfs[i]);
+	}
 	say("hakios: sb13: [installd t=150s] fs_perf(calls=%d ok=%d/%d opts=%#lx) "
 	    "b4u(ok=%d fail=%d) dirs=%d/%d\n",
 	    fpc, fpo, fpf, fopts, bo, bf, sdc, sdt);
@@ -1652,7 +1809,9 @@ all_hooks_done(void)
 	    __atomic_load_n(&id_enum_done, __ATOMIC_ACQUIRE) == 0 ||
 	    __atomic_load_n(&fs_dir_done, __ATOMIC_ACQUIRE) == 0 ||
 	    __atomic_load_n(&fs_perf_done, __ATOMIC_ACQUIRE) == 0 ||
-	    __atomic_load_n(&b4u_done, __ATOMIC_ACQUIRE) == 0)) {
+	    __atomic_load_n(&b4u_done, __ATOMIC_ACQUIRE) == 0 ||
+	    __atomic_load_n(&rescan_sys_done, __ATOMIC_ACQUIRE) == 0 ||
+	    __atomic_load_n(&rp_done, __ATOMIC_ACQUIRE) == 0)) {
 		return false;
 	}
 	if (!want_sb) {
@@ -1941,6 +2100,53 @@ install_hooks(void)
 					    (bundle_for_url_fn)method_getImplementation(m),
 					    __ATOMIC_RELEASE);
 					method_setImplementation(m, (IMP)hk_bundle_for_url);
+				}
+			}
+		}
+
+		if (__atomic_load_n(&rescan_sys_done, __ATOMIC_ACQUIRE) == 0) {
+			Class dcls = objc_getClass("MIDaemonConfiguration");
+
+			if (dcls == Nil) {
+				dcls = objc_getClass("MIGlobalConfiguration");
+			}
+			if (dcls != Nil) {
+				Method m = class_getInstanceMethod(dcls,
+				    sel_registerName("reScanSystemApps"));
+				int expected = 0;
+
+				if (m != NULL &&
+				    __atomic_compare_exchange_n(&rescan_sys_done, &expected, 1, false,
+				    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+					const char *enc = method_getTypeEncoding(m);
+
+					__atomic_store_n(&orig_rescan_sys,
+					    (void_fn)method_getImplementation(m),
+					    __ATOMIC_RELEASE);
+					method_setImplementation(m, (IMP)hk_rescan_sys_apps);
+					say("hakios: sb13: [%s] swizzled -[%s reScanSystemApps] enc=[%s] (log-only)\n",
+					    proc_name, class_getName(dcls), enc != NULL ? enc : "?");
+				}
+			}
+		}
+
+		if (__atomic_load_n(&rp_done, __ATOMIC_ACQUIRE) == 0) {
+			Class fmcls = objc_getClass("MIFileManager");
+
+			if (fmcls != Nil) {
+				Method m = class_getInstanceMethod(fmcls,
+				    sel_registerName("realPathForURL:ifChildOfURL:"));
+				int expected = 0;
+
+				if (m != NULL &&
+				    __atomic_compare_exchange_n(&rp_done, &expected, 1, false,
+				    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+					__atomic_store_n(&orig_real_path_if_child,
+					    (real_path_fn)method_getImplementation(m),
+					    __ATOMIC_RELEASE);
+					method_setImplementation(m, (IMP)hk_real_path_if_child);
+					say("hakios: sb13: [%s] swizzled -[MIFileManager realPathForURL:ifChildOfURL:]\n",
+					    proc_name);
 				}
 			}
 		}
