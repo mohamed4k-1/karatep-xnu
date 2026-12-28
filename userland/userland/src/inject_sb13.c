@@ -25,6 +25,7 @@
  * apps.
  */
 #include <dispatch/dispatch.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <objc/message.h>
@@ -42,6 +43,7 @@
 typedef id (*fallback_fn)(id, SEL, long);
 typedef id (*wall_cfg_fn)(id, SEL, long, unsigned long, long);
 typedef id (*scene_handle_fn)(id, SEL, id, id, id);
+typedef BOOL (*replace_item_fn)(id, SEL, id, id, id, unsigned long, id *, id *);
 typedef id (*alloc_fn)(Class, SEL);
 typedef id (*init_wall_fn)(id, SEL, long, long);
 typedef id (*autorelease_fn)(id, SEL);
@@ -50,20 +52,40 @@ typedef void (*set_color_fn)(id, SEL, id);
 typedef long (*get_long_fn)(id, SEL);
 typedef unsigned long (*get_ulong_fn)(id, SEL);
 typedef id (*get_id_fn)(id, SEL);
+typedef id (*get_id_for_key_fn)(id, SEL, id);
+typedef const char *(*get_cstr_fn)(id, SEL);
 typedef id (*cls_get_id_fn)(Class, SEL);
 typedef id (*str_utf8_fn)(Class, SEL, const char *);
 typedef id (*file_url_fn)(Class, SEL, id, BOOL);
 typedef BOOL (*responds_fn)(id, SEL, SEL);
 
+#define MAX_CS_EVENTS 8
+
+struct cs_replace_rec {
+	int seq;
+	int orig_ok;
+	int fallback_tried;
+	int fallback_rc;
+	int fallback_errno;
+	int ret_ok;
+	long err_code;
+	char err_domain[64];
+	char under_desc[192];
+	char orig_path[320];
+	char new_path[320];
+};
+
 static const char *proc_name = "?";
 static bool want_sb;
 static bool want_icons;
 static bool want_mi;
+static bool want_lsd;
 static int icons_done;
 static int mi_done;
 static int wall_done;
 static int wall_cfg_done;
 static int scene_done;
+static int replace_done;
 static int icons_hits;
 static int mi_hits;
 static int wall_fb_called;
@@ -77,6 +99,12 @@ static fallback_fn orig_fallback;
 static wall_cfg_fn orig_wall_cfg;
 static scene_handle_fn orig_scene_handle;
 static get_id_fn orig_sys_apps_dir;
+static replace_item_fn orig_replace_item;
+static pthread_mutex_t cs_lock = PTHREAD_MUTEX_INITIALIZER;
+static int cs_event_count;
+static int cs_event_total;
+static struct cs_replace_rec cs_events[MAX_CS_EVENTS];
+static char cs_saved_path[320];
 
 static int
 say_out(void)
@@ -102,7 +130,7 @@ say_out(void)
 static void
 say(const char *format, ...)
 {
-	char line[256];
+	char line[512];
 	va_list ap;
 	int n;
 
@@ -116,6 +144,324 @@ say(const char *format, ...)
 		n = sizeof(line) - 1;
 	}
 	write(say_out(), line, (size_t)n);
+}
+
+static bool
+has_csstore(const char *s)
+{
+	static const char pat[] = "csstore";
+
+	if (s == NULL) {
+		return false;
+	}
+	for (size_t i = 0; s[i] != '\0'; i++) {
+		size_t j = 0;
+
+		while (pat[j] != '\0') {
+			char c = s[i + j];
+
+			if (c >= 'A' && c <= 'Z') {
+				c = (char)(c - 'A' + 'a');
+			}
+			if (c != pat[j]) {
+				break;
+			}
+			j++;
+		}
+		if (pat[j] == '\0') {
+			return true;
+		}
+	}
+	return false;
+}
+
+static const char *
+ns_cstr(id obj)
+{
+	SEL resp_sel = sel_registerName("respondsToSelector:");
+	SEL desc_sel = sel_registerName("description");
+	SEL utf8_sel = sel_registerName("UTF8String");
+	id str = obj;
+
+	if (obj == nil) {
+		return "(nil)";
+	}
+	if (!((responds_fn)objc_msgSend)(str, resp_sel, utf8_sel)) {
+		if (!((responds_fn)objc_msgSend)(obj, resp_sel, desc_sel)) {
+			return "(obj)";
+		}
+		str = ((get_id_fn)objc_msgSend)(obj, desc_sel);
+		if (str == nil || !((responds_fn)objc_msgSend)(str, resp_sel, utf8_sel)) {
+			return "(obj)";
+		}
+	}
+	const char *s = ((get_cstr_fn)objc_msgSend)(str, utf8_sel);
+
+	return s != NULL ? s : "(null)";
+}
+
+static const char *
+url_to_cpath(id url)
+{
+	SEL resp_sel = sel_registerName("respondsToSelector:");
+	SEL path_sel = sel_registerName("path");
+	SEL utf8_sel = sel_registerName("UTF8String");
+
+	if (url == nil || !((responds_fn)objc_msgSend)(url, resp_sel, path_sel)) {
+		return NULL;
+	}
+	id path = ((get_id_fn)objc_msgSend)(url, path_sel);
+
+	if (path == nil || !((responds_fn)objc_msgSend)(path, resp_sel, utf8_sel)) {
+		return NULL;
+	}
+	return ((get_cstr_fn)objc_msgSend)(path, utf8_sel);
+}
+
+static void
+log_nserror_chain(const char *tag, int seq, id err, struct cs_replace_rec *rec)
+{
+	SEL resp_sel = sel_registerName("respondsToSelector:");
+	SEL dom_sel = sel_registerName("domain");
+	SEL code_sel = sel_registerName("code");
+	SEL ui_sel = sel_registerName("userInfo");
+	SEL desc_sel = sel_registerName("localizedDescription");
+	SEL obj_sel = sel_registerName("objectForKey:");
+	SEL str_sel = sel_registerName("stringWithUTF8String:");
+	Class str_cls = objc_getClass("NSString");
+	id under_key = nil;
+	int depth = 0;
+
+	if (str_cls != Nil && class_getClassMethod(str_cls, str_sel) != NULL) {
+		under_key = ((str_utf8_fn)objc_msgSend)(str_cls, str_sel, "NSUnderlyingError");
+	}
+	if (err == nil) {
+		say("hakios: sb13: [%s] %s #%d err=(nil)\n", proc_name, tag, seq);
+		return;
+	}
+	while (err != nil && depth < 4) {
+		const char *dom = "?";
+		const char *ldesc = "?";
+		const char *ui = "(nil)";
+		long code = 0;
+		id next_err = nil;
+
+		if (((responds_fn)objc_msgSend)(err, resp_sel, dom_sel)) {
+			dom = ns_cstr(((get_id_fn)objc_msgSend)(err, dom_sel));
+		}
+		if (((responds_fn)objc_msgSend)(err, resp_sel, code_sel)) {
+			code = ((get_long_fn)objc_msgSend)(err, code_sel);
+		}
+		if (((responds_fn)objc_msgSend)(err, resp_sel, desc_sel)) {
+			ldesc = ns_cstr(((get_id_fn)objc_msgSend)(err, desc_sel));
+		}
+		if (((responds_fn)objc_msgSend)(err, resp_sel, ui_sel)) {
+			id dict = ((get_id_fn)objc_msgSend)(err, ui_sel);
+
+			if (dict != nil) {
+				ui = ns_cstr(dict);
+				if (under_key != nil &&
+				    ((responds_fn)objc_msgSend)(dict, resp_sel, obj_sel)) {
+					next_err = ((get_id_for_key_fn)objc_msgSend)(
+					    dict, obj_sel, under_key);
+				}
+			}
+		}
+		if (depth == 0 && rec != NULL) {
+			rec->err_code = code;
+			snprintf(rec->err_domain, sizeof(rec->err_domain), "%s", dom);
+		} else if (depth == 1 && rec != NULL) {
+			snprintf(rec->under_desc, sizeof(rec->under_desc),
+			    "%s:%ld %s", dom, code, ldesc);
+		}
+		say("hakios: sb13: [%s] %s #%d err[d=%d] domain=%s code=%ld desc=[%s]\n",
+		    proc_name, tag, seq, depth, dom, code, ldesc);
+		say("hakios: sb13: [%s] %s #%d err[d=%d] userInfo=[%s]\n",
+		    proc_name, tag, seq, depth, ui);
+		err = next_err;
+		depth++;
+	}
+}
+
+static bool
+scan_fd_for_bytes(int fd, const char *needle)
+{
+	char buf[4096];
+	size_t nlen = strlen(needle);
+	size_t carry = 0;
+
+	if (nlen == 0 || nlen >= sizeof(buf) / 2) {
+		return false;
+	}
+	if (lseek(fd, 0, SEEK_SET) < 0) {
+		return false;
+	}
+	for (;;) {
+		ssize_t got = read(fd, buf + carry, sizeof(buf) - carry);
+
+		if (got <= 0) {
+			break;
+		}
+		size_t total = carry + (size_t)got;
+
+		if (total >= nlen) {
+			for (size_t i = 0; i + nlen <= total; i++) {
+				if (buf[i] == needle[0] &&
+				    memcmp(buf + i, needle, nlen) == 0) {
+					return true;
+				}
+			}
+		}
+		if (total >= nlen - 1) {
+			carry = nlen - 1;
+			memmove(buf, buf + total - carry, carry);
+		} else {
+			carry = total;
+		}
+	}
+	return false;
+}
+
+static void
+log_lsd_csstore_report(void)
+{
+	char path[320];
+	int count;
+	int total;
+	struct cs_replace_rec recs[MAX_CS_EVENTS];
+
+	pthread_mutex_lock(&cs_lock);
+	snprintf(path, sizeof(path), "%s", cs_saved_path);
+	count = cs_event_count;
+	total = cs_event_total;
+	memcpy(recs, cs_events, (size_t)count * sizeof(recs[0]));
+	pthread_mutex_unlock(&cs_lock);
+
+	say("hakios: sb13: [lsd t=150s] csstore replace_total=%d recorded=%d\n",
+	    total, count);
+	for (int i = 0; i < count; i++) {
+		const struct cs_replace_rec *r = &recs[i];
+
+		say("hakios: sb13: [lsd t=150s] rep#%d orig_ok=%d dom=%s code=%ld "
+		    "under=[%s] fb_tried=%d fb_rc=%d fb_errno=%d ret_ok=%d\n",
+		    r->seq, r->orig_ok, r->err_domain, r->err_code, r->under_desc,
+		    r->fallback_tried, r->fallback_rc, r->fallback_errno, r->ret_ok);
+	}
+	if (path[0] == '\0') {
+		say("hakios: sb13: [lsd t=150s] csstore path=(none)\n");
+		return;
+	}
+	int fd = open(path, O_RDONLY);
+
+	if (fd < 0) {
+		say("hakios: sb13: [lsd t=150s] csstore open failed errno=%d path=[%s]\n",
+		    errno, path);
+		return;
+	}
+	struct stat st;
+	long long fsize = (fstat(fd, &st) == 0) ? (long long)st.st_size : -1;
+	bool has_safari = scan_fd_for_bytes(fd, "com.apple.mobilesafari");
+	bool has_prefs = scan_fd_for_bytes(fd, "com.apple.Preferences");
+	bool has_cam = scan_fd_for_bytes(fd, "com.apple.camera");
+
+	close(fd);
+	say("hakios: sb13: [lsd t=150s] csstore size=%lld safari=%s prefs=%s camera=%s path=[%s]\n",
+	    fsize,
+	    has_safari ? "YES" : "NO",
+	    has_prefs ? "YES" : "NO",
+	    has_cam ? "YES" : "NO",
+	    path);
+}
+
+static BOOL
+hk_replace_item(id self, SEL _cmd, id orig_url, id new_url, id backup_name,
+    unsigned long opts, id *out_url, id *err_out)
+{
+	replace_item_fn orig = __atomic_load_n(&orig_replace_item, __ATOMIC_ACQUIRE);
+	const char *orig_path = url_to_cpath(orig_url);
+	const char *new_path = url_to_cpath(new_url);
+
+	if (!has_csstore(orig_path) && !has_csstore(new_path)) {
+		return orig != NULL ?
+		    orig(self, _cmd, orig_url, new_url, backup_name, opts, out_url, err_out) : NO;
+	}
+
+	id local_err = nil;
+	id local_out = nil;
+	BOOL ok = orig != NULL ?
+	    orig(self, _cmd, orig_url, new_url, backup_name, opts,
+		out_url != NULL ? &local_out : NULL, &local_err) : NO;
+	struct cs_replace_rec rec;
+	int seq;
+
+	memset(&rec, 0, sizeof(rec));
+	snprintf(rec.err_domain, sizeof(rec.err_domain), "%s", "(none)");
+	snprintf(rec.under_desc, sizeof(rec.under_desc), "%s", "(none)");
+	snprintf(rec.orig_path, sizeof(rec.orig_path), "%s", orig_path != NULL ? orig_path : "");
+	snprintf(rec.new_path, sizeof(rec.new_path), "%s", new_path != NULL ? new_path : "");
+	rec.orig_ok = ok ? 1 : 0;
+	rec.ret_ok = ok ? 1 : 0;
+
+	pthread_mutex_lock(&cs_lock);
+	seq = ++cs_event_total;
+	if (orig_path != NULL && orig_path[0] != '\0') {
+		snprintf(cs_saved_path, sizeof(cs_saved_path), "%s", orig_path);
+	}
+	pthread_mutex_unlock(&cs_lock);
+	rec.seq = seq;
+
+	say("hakios: sb13: [%s] replaceItem #%d ok=%s opts=%#lx new=[%s] orig=[%s]\n",
+	    proc_name, seq, ok ? "YES" : "NO", opts, rec.new_path, rec.orig_path);
+	if (!ok || local_err != nil) {
+		log_nserror_chain("replaceItem", seq, local_err, &rec);
+	}
+
+	if (!ok && new_path != NULL && orig_path != NULL &&
+	    new_path[0] != '\0' && orig_path[0] != '\0') {
+		struct stat st;
+
+		if (stat(new_path, &st) == 0) {
+			rec.fallback_tried = 1;
+			errno = 0;
+			int rc = rename(new_path, orig_path);
+			int saved_errno = (rc == 0) ? 0 : errno;
+
+			rec.fallback_rc = rc;
+			rec.fallback_errno = saved_errno;
+			say("hakios: sb13: [%s] replaceItem #%d fallback rename rc=%d errno=%d (%s) temp_size=%lld\n",
+			    proc_name, seq, rc, saved_errno, strerror(saved_errno),
+			    (long long)st.st_size);
+			if (rc == 0) {
+				ok = YES;
+				rec.ret_ok = 1;
+				local_out = orig_url;
+				local_err = nil;
+			}
+		} else {
+			int saved_errno = errno;
+
+			rec.fallback_tried = 0;
+			rec.fallback_rc = -1;
+			rec.fallback_errno = saved_errno;
+			say("hakios: sb13: [%s] replaceItem #%d temp missing stat errno=%d (%s)\n",
+			    proc_name, seq, saved_errno, strerror(saved_errno));
+		}
+	}
+
+	if (out_url != NULL && ok) {
+		*out_url = local_out != nil ? local_out : orig_url;
+	}
+	if (err_out != NULL) {
+		*err_out = ok ? nil : local_err;
+	}
+
+	pthread_mutex_lock(&cs_lock);
+	if (cs_event_count < MAX_CS_EVENTS) {
+		cs_events[cs_event_count++] = rec;
+	}
+	pthread_mutex_unlock(&cs_lock);
+
+	return ok;
 }
 
 static id
@@ -273,7 +619,7 @@ status_thread(void *arg)
 	for (int i = 0; i < 2; i++) {
 		sleep((unsigned int)delays[i]);
 		elapsed += delays[i];
-		say("hakios: sb13: [%s t=%ds] pid=%d hooks(ic=%d mi=%d wf=%d wc=%d sc=%d) "
+		say("hakios: sb13: [%s t=%ds] pid=%d hooks(ic=%d mi=%d wf=%d wc=%d sc=%d ri=%d) "
 		    "ci_hits=%d mi_hits=%d scene_nil=%d\n",
 		    proc_name, elapsed, getpid(),
 		    __atomic_load_n(&icons_done, __ATOMIC_RELAXED),
@@ -281,9 +627,13 @@ status_thread(void *arg)
 		    __atomic_load_n(&wall_done, __ATOMIC_RELAXED),
 		    __atomic_load_n(&wall_cfg_done, __ATOMIC_RELAXED),
 		    __atomic_load_n(&scene_done, __ATOMIC_RELAXED),
+		    __atomic_load_n(&replace_done, __ATOMIC_RELAXED),
 		    __atomic_load_n(&icons_hits, __ATOMIC_RELAXED),
 		    __atomic_load_n(&mi_hits, __ATOMIC_RELAXED),
 		    __atomic_load_n(&scene_nil_hits, __ATOMIC_RELAXED));
+	}
+	if (want_lsd) {
+		log_lsd_csstore_report();
 	}
 	return NULL;
 }
@@ -423,6 +773,9 @@ all_hooks_done(void)
 	if (want_mi && __atomic_load_n(&mi_done, __ATOMIC_ACQUIRE) == 0) {
 		return false;
 	}
+	if (want_lsd && __atomic_load_n(&replace_done, __ATOMIC_ACQUIRE) == 0) {
+		return false;
+	}
 	if (!want_sb) {
 		return true;
 	}
@@ -468,6 +821,28 @@ install_hooks(void)
 			    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
 				method_setImplementation(m, (IMP)hk_canUseCoreImage);
 				say("hakios: sb13: [%s] swizzled -[ISCompositor canUseCoreImage] -> NO\n",
+				    proc_name);
+			}
+		}
+	}
+
+	if (want_lsd && __atomic_load_n(&replace_done, __ATOMIC_ACQUIRE) == 0) {
+		Class cls = objc_getClass("NSFileManager");
+
+		if (cls != Nil) {
+			Method m = class_getInstanceMethod(cls, sel_registerName(
+			    "replaceItemAtURL:withItemAtURL:backupItemName:options:resultingItemURL:error:"));
+			int expected = 0;
+
+			if (m != NULL &&
+			    __atomic_compare_exchange_n(&replace_done, &expected, 1, false,
+			    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+				__atomic_store_n(&orig_replace_item,
+				    (replace_item_fn)method_getImplementation(m),
+				    __ATOMIC_RELEASE);
+				method_setImplementation(m, (IMP)hk_replace_item);
+				say("hakios: sb13: [%s] swizzled "
+				    "-[NSFileManager replaceItemAtURL:withItemAtURL:...]\n",
 				    proc_name);
 			}
 		}
@@ -565,6 +940,7 @@ hakios_sb13_init(void)
 	want_icons = (name != NULL &&
 	    (strcmp(name, "SpringBoard") == 0 || strcmp(name, "iconservicesagent") == 0));
 	want_mi = (name != NULL && strcmp(name, "iconservicesagent") != 0);
+	want_lsd = (name != NULL && strcmp(name, "lsd") == 0);
 	say("hakios: sb13: loaded into %s (pid %d)\n", proc_name, getpid());
 	install_hooks();
 	if (!all_hooks_done()) {
