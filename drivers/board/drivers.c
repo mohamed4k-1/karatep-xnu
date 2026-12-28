@@ -165,7 +165,7 @@ hakios_drivers_init(void)
 		hakios_sparse_init();  /* /dev/rsp0: part of an image too big to hold */
 	}
 	hakios_karatep_sdhci_init();  /* boot-arg sdhci_msm=1: karatep RO eMMC/SD/ft5x06 probes */
-	hakios_karatep_a5xx_init();   /* boot-arg a5xx=1: karatep Adreno 505 read-only probe */
+	hakios_karatep_a5xx_init();   /* a5xx=1: GPU probe, a5xx=2: +SMMU probe */
 #if APFS
 	if (CONFIG_APFS_CHECK) {
 		hakios_apfs_check_init();  /* mounts and walks /dev/rvblk0 once userland has /private/var up */

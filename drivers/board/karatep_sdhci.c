@@ -1476,8 +1476,9 @@ hakios_karatep_sdhci_init(void)
 }
 
 /*
- * P3.1: Adreno 505 (MSM8937) read-only bring-up probe.
- * Enabled only when boot-arg a5xx=1 is passed (default off).
+ * P3.1b: Adreno 505 (MSM8937) read-only bring-up probe.
+ * Enabled only when boot-arg a5xx=1 (GPU only, skips SMMU) or a5xx=2
+ * (also enables smmu_cfg and probes smmu@1c40000) is passed (default off).
  * Verified offsets from msm8937-lenovo-karatep.dtb, Linux gcc-msm8917.c,
  * gdsc.c, and drivers/gpu/drm/msm/registers/adreno/a5xx.xml.
  * Zero DMA, zero firmware upload, zero GPU register writes.
@@ -1568,22 +1569,43 @@ a5xx_cbcr_on(vm_offset_t gcc_va, uint32_t en_off, uint32_t en_bit, uint32_t halt
 	return (hv & GCC_CBCR_CLK_OFF) == 0;
 }
 
+static uint32_t
+a5xx_log_r32(vm_offset_t base, uint32_t off, const char *label)
+{
+	char line[128];
+
+	snprintf(line, sizeof(line), "a5xx: read %s (0x%x)\n", label, off);
+	klog_msg(line);
+	__asm__ volatile ("dsb sy" ::: "memory");
+	uint32_t v = mmio_r32(base, off);
+	__asm__ volatile ("dsb sy" ::: "memory");
+	snprintf(line, sizeof(line), "a5xx: %s (0x%x) = 0x%08x\n", label, off, v);
+	klog_msg(line);
+	__asm__ volatile ("dsb sy" ::: "memory");
+	return v;
+}
+
 void hakios_karatep_a5xx_init(void);
 void
 hakios_karatep_a5xx_init(void)
 {
-	uint32_t enabled = 0;
+	uint32_t mode = 0;
 	char line[200];
 
-	if (!PE_parse_boot_argn("a5xx", &enabled, sizeof(enabled)) || !enabled) {
+	if (!PE_parse_boot_argn("a5xx", &mode, sizeof(mode)) || mode == 0) {
 		return;
 	}
-	klog_msg("a5xx: P3.1 read-only Adreno 505 probe (a5xx=1, zero DMA/fw/GPU writes)\n");
+	bool probe_smmu = (mode >= 2);
+	snprintf(line, sizeof(line),
+	    "a5xx: P3.1b read-only Adreno 505 probe (a5xx=%u smmu=%d, zero DMA/fw/GPU writes)\n",
+	    mode, probe_smmu ? 1 : 0);
+	klog_msg(line);
+	__asm__ volatile ("dsb sy" ::: "memory");
 
 	vm_offset_t gcc_va = ml_io_map(GCC_BASE, GCC_SIZE);
-	vm_offset_t smmu_va = ml_io_map(A5XX_SMMU_BASE, A5XX_SMMU_SIZE);
+	vm_offset_t smmu_va = probe_smmu ? ml_io_map(A5XX_SMMU_BASE, A5XX_SMMU_SIZE) : 0;
 	vm_offset_t gpu_va = ml_io_map(A5XX_GPU_BASE, A5XX_GPU_SIZE);
-	if (gcc_va == 0 || smmu_va == 0 || gpu_va == 0) {
+	if (gcc_va == 0 || gpu_va == 0 || (probe_smmu && smmu_va == 0)) {
 		snprintf(line, sizeof(line), "a5xx: ml_io_map failed (gcc=%#lx smmu=%#lx gpu=%#lx)\n",
 		    (unsigned long)gcc_va, (unsigned long)smmu_va, (unsigned long)gpu_va);
 		klog_msg(line);
@@ -1602,14 +1624,13 @@ hakios_karatep_a5xx_init(void)
 	    mmio_r32(gcc_va, GCC_OXILI_AON_CBCR),
 	    mmio_r32(gcc_va, GCC_SMMU_CFG_HALT_REG));
 	klog_msg(line);
+	__asm__ volatile ("dsb sy" ::: "memory");
 
 	bool cx_on = a5xx_gdsc_on(gcc_va, GCC_OXILI_CX_GDSCR, "oxili_cx");
 	if (!cx_on) {
 		klog_msg("a5xx: oxili_cx_gdsc stayed OFF; stopping safely before MMIO reads\n");
 		return;
 	}
-	bool smmu_clk = a5xx_cbcr_on(gcc_va, GCC_SMMU_CFG_EN_REG, GCC_SMMU_CFG_EN_BIT,
-	    GCC_SMMU_CFG_HALT_REG, "smmu_cfg");
 	bool bimc_clk = a5xx_cbcr_on(gcc_va, GCC_BIMC_GPU_CBCR, GCC_CBCR_ENABLE,
 	    GCC_BIMC_GPU_CBCR, "bimc_gpu");
 	bool ahb_clk = a5xx_cbcr_on(gcc_va, GCC_OXILI_AHB_CBCR, GCC_CBCR_ENABLE,
@@ -1619,16 +1640,19 @@ hakios_karatep_a5xx_init(void)
 	(void)a5xx_cbcr_on(gcc_va, GCC_OXILI_AON_CBCR, GCC_CBCR_ENABLE,
 	    GCC_OXILI_AON_CBCR, "oxili_aon");
 
-	if (smmu_clk) {
-		snprintf(line, sizeof(line),
-		    "a5xx: smmu@1c40000 sCR0=0x%08x IDR0=0x%08x IDR1=0x%08x IDR7=0x%08x\n",
-		    mmio_r32(smmu_va, SMMU_SCR0),
-		    mmio_r32(smmu_va, SMMU_IDR0),
-		    mmio_r32(smmu_va, SMMU_IDR1),
-		    mmio_r32(smmu_va, SMMU_IDR7));
-		klog_msg(line);
+	if (probe_smmu) {
+		bool smmu_clk = a5xx_cbcr_on(gcc_va, GCC_SMMU_CFG_EN_REG, GCC_SMMU_CFG_EN_BIT,
+		    GCC_SMMU_CFG_HALT_REG, "smmu_cfg");
+		if (smmu_clk) {
+			(void)a5xx_log_r32(smmu_va, SMMU_SCR0, "smmu.sCR0");
+			(void)a5xx_log_r32(smmu_va, SMMU_IDR0, "smmu.IDR0");
+			(void)a5xx_log_r32(smmu_va, SMMU_IDR1, "smmu.IDR1");
+			(void)a5xx_log_r32(smmu_va, SMMU_IDR7, "smmu.IDR7");
+		} else {
+			klog_msg("a5xx: smmu_cfg clk OFF; skipping SMMU reads\n");
+		}
 	} else {
-		klog_msg("a5xx: smmu_cfg clk OFF; skipping SMMU reads\n");
+		klog_msg("a5xx: skipping smmu@1c40000 (use a5xx=2 to probe SMMU)\n");
 	}
 
 	bool gx_on = a5xx_gdsc_on(gcc_va, GCC_OXILI_GX_GDSCR, "oxili_gx");
@@ -1640,29 +1664,25 @@ hakios_karatep_a5xx_init(void)
 	}
 
 	/* Note: a5xx.xml has no RBBM_CHIP_ID register; A505 identity comes from DT/fuses. */
-	uint32_t ao_lo1 = mmio_r32(gpu_va, A5XX_RBBM_ALWAYSON_COUNTER_LO);
+	uint32_t ao_lo1 = a5xx_log_r32(gpu_va, A5XX_RBBM_ALWAYSON_COUNTER_LO, "gpu.alwayson_lo1");
 	for (volatile uint32_t i = 0; i < 2000; i++) {
 		__asm__ volatile ("yield");
 	}
-	uint32_t ao_lo2 = mmio_r32(gpu_va, A5XX_RBBM_ALWAYSON_COUNTER_LO);
-	uint32_t ao_hi = mmio_r32(gpu_va, A5XX_RBBM_ALWAYSON_COUNTER_HI);
-	uint32_t rbbm_st = mmio_r32(gpu_va, A5XX_RBBM_STATUS);
-	uint32_t rbbm_st3 = mmio_r32(gpu_va, A5XX_RBBM_STATUS3);
-	uint32_t int_st = mmio_r32(gpu_va, A5XX_RBBM_INT_0_STATUS);
-	uint32_t rb_base = mmio_r32(gpu_va, A5XX_CP_RB_BASE);
-	uint32_t rb_rptr = mmio_r32(gpu_va, A5XX_CP_RB_RPTR);
-	uint32_t rb_wptr = mmio_r32(gpu_va, A5XX_CP_RB_WPTR);
-	snprintf(line, sizeof(line),
-	    "a5xx: gpu@1c00000 alwayson=0x%08x->0x%08x (hi=0x%08x) st=0x%08x st3=0x%08x int0=0x%08x rb(base=0x%08x r=0x%08x w=0x%08x)\n",
-	    ao_lo1, ao_lo2, ao_hi, rbbm_st, rbbm_st3, int_st, rb_base, rb_rptr, rb_wptr);
+	uint32_t ao_lo2 = a5xx_log_r32(gpu_va, A5XX_RBBM_ALWAYSON_COUNTER_LO, "gpu.alwayson_lo2");
+	(void)a5xx_log_r32(gpu_va, A5XX_RBBM_ALWAYSON_COUNTER_HI, "gpu.alwayson_hi");
+	snprintf(line, sizeof(line), "a5xx: alwayson delta=0x%08x\n", ao_lo2 - ao_lo1);
 	klog_msg(line);
+	__asm__ volatile ("dsb sy" ::: "memory");
+
+	(void)a5xx_log_r32(gpu_va, A5XX_RBBM_STATUS, "gpu.rbbm_status");
+	(void)a5xx_log_r32(gpu_va, A5XX_RBBM_STATUS3, "gpu.rbbm_status3");
+	(void)a5xx_log_r32(gpu_va, A5XX_RBBM_INT_0_STATUS, "gpu.rbbm_int0_status");
+	(void)a5xx_log_r32(gpu_va, A5XX_CP_RB_BASE, "gpu.cp_rb_base");
+	(void)a5xx_log_r32(gpu_va, A5XX_CP_RB_RPTR, "gpu.cp_rb_rptr");
+	(void)a5xx_log_r32(gpu_va, A5XX_CP_RB_WPTR, "gpu.cp_rb_wptr");
 
 	/* Read SECVID trust registers last so all prior status survives in ramoops if TZ faults. */
-	klog_msg("a5xx: reading RBBM_SECVID_TRUST_CONFIG/CNTL (0x3c000/0x3d000)\n");
-	uint32_t trust_cfg = mmio_r32(gpu_va, A5XX_RBBM_SECVID_TRUST_CONFIG);
-	uint32_t trust_cntl = mmio_r32(gpu_va, A5XX_RBBM_SECVID_TRUST_CNTL);
-	snprintf(line, sizeof(line),
-	    "a5xx: secvid trust_cfg=0x%08x trust_cntl=0x%08x\n",
-	    trust_cfg, trust_cntl);
-	klog_msg(line);
+	(void)a5xx_log_r32(gpu_va, A5XX_RBBM_SECVID_TRUST_CONFIG, "gpu.secvid_trust_cfg");
+	(void)a5xx_log_r32(gpu_va, A5XX_RBBM_SECVID_TRUST_CNTL, "gpu.secvid_trust_cntl");
+	klog_msg("a5xx: P3.1b probe complete\n");
 }
