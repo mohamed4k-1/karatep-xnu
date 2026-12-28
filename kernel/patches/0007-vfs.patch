@@ -507,7 +507,7 @@ diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
 diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
 --- a/bsd/vfs/vfs_syscalls.c
 +++ b/bsd/vfs/vfs_syscalls.c
-@@ -9517,6 +9517,33 @@ rename_submounts_callback(mount_t mp, vo
+@@ -9517,6 +9517,33 @@ rename_submounts_callback(mount_t mp, void *arg)
   * Rename files.  Source and destination must either both be directories,
   * or both not be directories.  If target is a directory, it must be empty.
   */
@@ -591,7 +591,7 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  	kfree_type(typeof(*__rename_data), __rename_data);
  	return error;
  }
-@@ -14427,6 +14497,16 @@ fsgetpath_extended(user_addr_t buf, user
+@@ -14427,6 +14497,16 @@ fsgetpath_extended(user_addr_t buf, user_size_t bufsize, user_addr_t user_fsid,
  	int error;
  
  	if (options & ~(FSOPT_NOFIRMLINKPATH | FSOPT_ISREALFSID)) {
@@ -608,7 +608,7 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  		return EINVAL;
  	}
  
-@@ -14456,6 +14536,19 @@ fsgetpath_extended(user_addr_t buf, user
+@@ -14456,6 +14536,19 @@ fsgetpath_extended(user_addr_t buf, user_size_t bufsize, user_addr_t user_fsid,
  
  	*retval = (user_ssize_t)length; /* may be superseded by error */
  out:
