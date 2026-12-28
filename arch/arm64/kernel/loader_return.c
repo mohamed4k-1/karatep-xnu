@@ -1035,10 +1035,36 @@ loader_log_puts(const char *s)
  * Everything printf()/IOLog()/os_log wrote ends up in the kernel message
  * buffer (what dmesg shows), whether or not a console displayed it.
  */
+static bool
+line_has_memorystatus(const char *s, size_t n)
+{
+	static const char pat[] = "memorystatus:";
+	const size_t plen = sizeof(pat) - 1;
+
+	if (n < plen) {
+		return false;
+	}
+	for (size_t i = 0; i + plen <= n; i++) {
+		size_t j = 0;
+
+		while (j < plen && s[i + j] == pat[j]) {
+			j++;
+		}
+		if (j == plen) {
+			return true;
+		}
+	}
+	return false;
+}
+
 static void
 loader_log_append_msgbuf(void)
 {
 	struct msgbuf *mb = msgbufp;
+	static char line[512];
+	size_t llen = 0;
+	bool skipping = false;
+	bool passing = false;
 
 	if (mb == NULL || mb->msg_bufc == NULL || mb->msg_size <= 0 || mb->msg_bufx < 0 || mb->msg_bufx > mb->msg_size) {
 		return;
@@ -1049,9 +1075,48 @@ loader_log_append_msgbuf(void)
 		int from = pass == 0 ? mb->msg_bufx : 0;
 		int to = pass == 0 ? mb->msg_size : mb->msg_bufx;
 		for (int i = from; i < to; i++) {
-			if (mb->msg_bufc[i] != 0) {
-				loader_log_putc(mb->msg_bufc[i]);
+			char c = mb->msg_bufc[i];
+
+			if (c == 0) {
+				continue;
 			}
+			if (skipping) {
+				if (c == '\n') {
+					skipping = false;
+				}
+				continue;
+			}
+			if (passing) {
+				loader_log_putc(c);
+				if (c == '\n') {
+					passing = false;
+				}
+				continue;
+			}
+			line[llen++] = c;
+			if (c == '\n') {
+				if (!line_has_memorystatus(line, llen)) {
+					for (size_t k = 0; k < llen; k++) {
+						loader_log_putc(line[k]);
+					}
+				}
+				llen = 0;
+			} else if (llen == sizeof(line)) {
+				if (line_has_memorystatus(line, llen)) {
+					skipping = true;
+				} else {
+					for (size_t k = 0; k < llen; k++) {
+						loader_log_putc(line[k]);
+					}
+					passing = true;
+				}
+				llen = 0;
+			}
+		}
+	}
+	if (llen > 0 && !line_has_memorystatus(line, llen)) {
+		for (size_t k = 0; k < llen; k++) {
+			loader_log_putc(line[k]);
 		}
 	}
 }
