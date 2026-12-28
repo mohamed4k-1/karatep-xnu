@@ -12,6 +12,9 @@
 #include <dispatch/dispatch.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <libkern/OSCacheControl.h>
+#include <mach-o/dyld.h>
+#include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -542,6 +545,109 @@ input_thread(__unused void *arg)
 	}
 }
 
+/*
+ * On iOS 13.7 without an IOAcceleratorES / Metal device, QuartzCore's
+ * com.apple.coreanimation.asynchronous idle teardown (QuartzCore+0x2f2b0)
+ * calls QuartzCore+0x2f2fc -> MTLCreateSystemDefaultDevice(), gets NULL, and
+ * immediately dereferences it at QuartzCore+0x2f2c4 (unslid 0x186e832c4).
+ * Every other caller in QuartzCore checks for NULL. Replace the 5-word call
+ * sequence (20 bytes) with an indirect call to quartzcore_async_purge_if_ctx()
+ * that checks ctx and *ctx before invoking vtable offset 184 (0xb8) with 0,
+ * then branches to QuartzCore+0x2f2d8 (timer cleanup).
+ */
+#define QC_IMAGE_PATH                   "/System/Library/Frameworks/QuartzCore.framework/QuartzCore"
+#define QC_ASYNC_NULL_DEREF_OFF         0x2f2c4UL       /* unslid 0x186e832c4 */
+
+static void
+quartzcore_async_purge_if_ctx(void *ctx)
+{
+	void *renderer;
+	uintptr_t *vtable;
+	void (*fn)(void *, int);
+
+	if (ctx == NULL) {
+		return;
+	}
+	renderer = *(void **)ctx;
+	if (renderer == NULL) {
+		return;
+	}
+	vtable = *(uintptr_t **)renderer;
+	if (vtable == NULL) {
+		return;
+	}
+	fn = (void (*)(void *, int))vtable[184 / sizeof(uintptr_t)];
+	if (fn != NULL) {
+		fn(renderer, 0);
+	}
+}
+
+static void
+quartzcore_async_null_fix(const struct mach_header *mh, __unused intptr_t slide)
+{
+	static const uint32_t was[5] = {
+		0xf9400000,     /* ldr  x0, [x0] */
+		0xf9400008,     /* ldr  x8, [x0] */
+		0xf9405d08,     /* ldr  x8, [x8, #184] */
+		0x52800001,     /* mov  w1, #0 */
+		0xd63f0100,     /* blr  x8 */
+	};
+	static bool checked;
+	uint32_t now[5];
+	uint64_t target = (uint64_t)(uintptr_t)&quartzcore_async_purge_if_ctx;
+	uint32_t count;
+	bool is_qc = false;
+	uint32_t *at;
+	vm_address_t page;
+	vm_size_t len;
+	kern_return_t kr;
+
+	if (checked || mh == NULL) {
+		return;
+	}
+	count = _dyld_image_count();
+	for (uint32_t i = 0; i < count; i++) {
+		if (_dyld_get_image_header(i) == mh) {
+			const char *path = _dyld_get_image_name(i);
+
+			is_qc = (path != NULL && strcmp(path, QC_IMAGE_PATH) == 0);
+			break;
+		}
+	}
+	if (!is_qc) {
+		return;
+	}
+	checked = true;
+
+	now[0] = 0x58000070;    /* ldr  x16, #12 */
+	now[1] = 0xd63f0200;    /* blr  x16 */
+	now[2] = 0x14000003;    /* b    #12 (-> QuartzCore+0x2f2d8) */
+	memcpy(&now[3], &target, sizeof(target));
+
+	at = (uint32_t *)((uintptr_t)mh + QC_ASYNC_NULL_DEREF_OFF);
+	if (memcmp(at, now, sizeof(now)) == 0) {
+		say("hakios: input: QuartzCore+0x2f2c4 NULL guard already installed\n");
+		return;
+	}
+	if (memcmp(at, was, sizeof(was)) != 0) {
+		say("hakios: input: QuartzCore+0x2f2c4 mismatch (%#x %#x), left alone\n", at[0], at[1]);
+		return;
+	}
+	page = (vm_address_t)at & ~(vm_address_t)(vm_page_size - 1);
+	len = (vm_size_t)((((uintptr_t)at + sizeof(was) + vm_page_size - 1) &
+	    ~(vm_address_t)(vm_page_size - 1)) - page);
+	kr = vm_protect(mach_task_self(), page, len, FALSE,
+	    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+	if (kr != KERN_SUCCESS) {
+		say("hakios: input: QuartzCore+0x2f2c4 vm_protect(RW) failed: %#x\n", kr);
+		return;
+	}
+	memcpy(at, now, sizeof(now));
+	kr = vm_protect(mach_task_self(), page, len, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
+	sys_icache_invalidate(at, sizeof(now));
+	say("hakios: input: QuartzCore+0x2f2c4 NULL guard installed (rx_kr=%#x)\n", kr);
+}
+
 __attribute__((constructor))
 static void
 hakios_touch_init(void)
@@ -553,6 +659,7 @@ hakios_touch_init(void)
 	if (name == NULL || strcmp(name, "backboardd") != 0) {
 		return;
 	}
+	_dyld_register_func_for_add_image(quartzcore_async_null_fix);
 	if (pthread_create(&thread, NULL, input_thread, NULL) == 0) {
 		pthread_detach(thread);
 	}
