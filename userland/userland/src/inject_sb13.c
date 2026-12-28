@@ -1,22 +1,28 @@
 /*
- * libhakios-sb13.dylib: minimal IconServices, wallpaper, and scene-handle
- * compatibility shims for plain-arm64 iOS 13.7 on karatep (MSM8937).
+ * libhakios-sb13.dylib: minimal IconServices, wallpaper, scene-handle, and
+ * MobileInstallation compatibility shims for plain-arm64 iOS 13.7 on karatep
+ * (MSM8937).
  *
  * Under cigl_stub=1, CoreImage GL contexts return nil. IconServices drops icon
  * layers whenever -[ISCompositor canUseCoreImage] is YES because
  * createCGImage:fromRect: yields NULL; forcing NO selects the CoreGraphics
  * drawLayer:resourceProvider:inContext: fallback directly.
  *
- * Wallpapers~iphone.plist maps iPhone10,6 to Live wallpaper 1010, so
- * SBFWallpaperConfigurationManager bypasses fallbackWallpaperConfigurationForVarient:
- * and returns a non-nil configuration whose media fails to render. Intercepting
- * wallpaperConfigurationForVariant:includingValuesForTypes:wallpaperMode: logs
- * the original type and supplies a slate-blue type:4 configuration instead.
+ * Wallpapers~iphone.plist maps iPhone10,6 to Live wallpaper 1010, and
+ * SBFWallpaperConfigurationManager returns type:4 with blackColor when no
+ * image is present. Intercepting wallpaperConfigurationForVariant:... logs the
+ * original type and supplies a slate-blue type:4 configuration instead.
  *
  * Swiping into Today/Spotlight triggers repeated Spotlight launch failures
  * (pid -1), which hits an assertion in
  * -[SBSceneManager _fetchOrCreateApplicationSceneHandleForApplication:withIdentity:orScene:]
  * when application is nil. Returning nil prevents the respring crash.
+ *
+ * MIGlobalConfiguration -_bundleIDMapForBundlesInDirectory:... enumerates
+ * systemAppsDirectory (/Applications) with ignoreSymlinks:YES. On karatep,
+ * /Applications is a symlink to /private/preboot/Cryptexes/OS/Applications, so
+ * returning the real directory path lets MobileInstallation discover system
+ * apps.
  */
 #include <dispatch/dispatch.h>
 #include <fcntl.h>
@@ -45,15 +51,21 @@ typedef long (*get_long_fn)(id, SEL);
 typedef unsigned long (*get_ulong_fn)(id, SEL);
 typedef id (*get_id_fn)(id, SEL);
 typedef id (*cls_get_id_fn)(Class, SEL);
+typedef id (*str_utf8_fn)(Class, SEL, const char *);
+typedef id (*file_url_fn)(Class, SEL, id, BOOL);
 typedef BOOL (*responds_fn)(id, SEL, SEL);
 
 static const char *proc_name = "?";
 static bool want_sb;
+static bool want_icons;
+static bool want_mi;
 static int icons_done;
+static int mi_done;
 static int wall_done;
 static int wall_cfg_done;
 static int scene_done;
 static int icons_hits;
+static int mi_hits;
 static int wall_fb_called;
 static int wall_cfg_logged_mask;
 static int wall_orig_type[2] = { -1, -1 };
@@ -64,6 +76,7 @@ static int scene_nil_hits;
 static fallback_fn orig_fallback;
 static wall_cfg_fn orig_wall_cfg;
 static scene_handle_fn orig_scene_handle;
+static get_id_fn orig_sys_apps_dir;
 
 static int
 say_out(void)
@@ -180,12 +193,21 @@ log_sb_snapshot(void *ctx)
 {
 	int secs = (int)(intptr_t)ctx;
 	SEL resp_sel = sel_registerName("respondsToSelector:");
+	long mi_sys = -1;
 	long ws_all = -1;
 	long ws_inst = -1;
 	long model_leaf = -1;
 	long model_leaf_ids = -1;
 	long model_vis_ids = -1;
 	long root_icons = -1;
+
+	Class mi_cls = objc_getClass("MIGlobalConfiguration");
+	SEL mi_shared_sel = sel_registerName("sharedInstance");
+	if (mi_cls != Nil && class_getClassMethod(mi_cls, mi_shared_sel) != NULL) {
+		id mi = ((cls_get_id_fn)objc_msgSend)(mi_cls, mi_shared_sel);
+
+		mi_sys = collection_count(mi, "systemAppBundleIDToInfoMap");
+	}
 
 	Class ws_cls = objc_getClass("LSApplicationWorkspace");
 	SEL def_ws_sel = sel_registerName("defaultWorkspace");
@@ -220,12 +242,13 @@ log_sb_snapshot(void *ctx)
 		}
 	}
 
-	say("hakios: sb13: [%s t=%ds] ls_all=%ld ls_inst=%ld "
+	say("hakios: sb13: [%s t=%ds] mi_sys=%ld ls_all=%ld ls_inst=%ld "
 	    "leaf=%ld leaf_ids=%ld vis_ids=%ld root_icons=%ld "
-	    "ci_hits=%d scene_nil=%d\n",
-	    proc_name, secs, ws_all, ws_inst,
+	    "ci_hits=%d mi_hits=%d scene_nil=%d\n",
+	    proc_name, secs, mi_sys, ws_all, ws_inst,
 	    model_leaf, model_leaf_ids, model_vis_ids, root_icons,
 	    __atomic_load_n(&icons_hits, __ATOMIC_RELAXED),
+	    __atomic_load_n(&mi_hits, __ATOMIC_RELAXED),
 	    __atomic_load_n(&scene_nil_hits, __ATOMIC_RELAXED));
 	say("hakios: sb13: [%s t=%ds] wall lock(type=%d img=%d vid=%d rep=%d) "
 	    "home(type=%d img=%d vid=%d rep=%d) fb_hit=%d\n",
@@ -250,17 +273,50 @@ status_thread(void *arg)
 	for (int i = 0; i < 2; i++) {
 		sleep((unsigned int)delays[i]);
 		elapsed += delays[i];
-		say("hakios: sb13: [%s t=%ds] pid=%d hooks(ic=%d wf=%d wc=%d sc=%d) "
-		    "ci_hits=%d scene_nil=%d\n",
+		say("hakios: sb13: [%s t=%ds] pid=%d hooks(ic=%d mi=%d wf=%d wc=%d sc=%d) "
+		    "ci_hits=%d mi_hits=%d scene_nil=%d\n",
 		    proc_name, elapsed, getpid(),
 		    __atomic_load_n(&icons_done, __ATOMIC_RELAXED),
+		    __atomic_load_n(&mi_done, __ATOMIC_RELAXED),
 		    __atomic_load_n(&wall_done, __ATOMIC_RELAXED),
 		    __atomic_load_n(&wall_cfg_done, __ATOMIC_RELAXED),
 		    __atomic_load_n(&scene_done, __ATOMIC_RELAXED),
 		    __atomic_load_n(&icons_hits, __ATOMIC_RELAXED),
+		    __atomic_load_n(&mi_hits, __ATOMIC_RELAXED),
 		    __atomic_load_n(&scene_nil_hits, __ATOMIC_RELAXED));
 	}
 	return NULL;
+}
+
+static id
+hk_system_apps_dir(id self, SEL _cmd)
+{
+	Class str_cls = objc_getClass("NSString");
+	Class url_cls = objc_getClass("NSURL");
+	SEL str_sel = sel_registerName("stringWithUTF8String:");
+	SEL url_sel = sel_registerName("fileURLWithPath:isDirectory:");
+
+	if (str_cls != Nil && url_cls != Nil &&
+	    class_getClassMethod(str_cls, str_sel) != NULL &&
+	    class_getClassMethod(url_cls, url_sel) != NULL) {
+		id path = ((str_utf8_fn)objc_msgSend)(str_cls, str_sel,
+		    "/private/preboot/Cryptexes/OS/Applications");
+
+		if (path != nil) {
+			id url = ((file_url_fn)objc_msgSend)(url_cls, url_sel, path, YES);
+
+			if (url != nil) {
+				if (__atomic_add_fetch(&mi_hits, 1, __ATOMIC_RELAXED) == 1) {
+					say("hakios: sb13: [%s] systemAppsDirectory -> "
+					    "/private/preboot/Cryptexes/OS/Applications\n",
+					    proc_name);
+				}
+				return url;
+			}
+		}
+	}
+	get_id_fn orig = __atomic_load_n(&orig_sys_apps_dir, __ATOMIC_ACQUIRE);
+	return orig != NULL ? orig(self, _cmd) : nil;
 }
 
 static BOOL
@@ -361,7 +417,10 @@ hk_fetch_scene_handle(id self, SEL _cmd, id app, id identity, id scene)
 static bool
 all_hooks_done(void)
 {
-	if (__atomic_load_n(&icons_done, __ATOMIC_ACQUIRE) == 0) {
+	if (want_icons && __atomic_load_n(&icons_done, __ATOMIC_ACQUIRE) == 0) {
+		return false;
+	}
+	if (want_mi && __atomic_load_n(&mi_done, __ATOMIC_ACQUIRE) == 0) {
 		return false;
 	}
 	if (!want_sb) {
@@ -375,7 +434,29 @@ all_hooks_done(void)
 static void
 install_hooks(void)
 {
-	if (__atomic_load_n(&icons_done, __ATOMIC_ACQUIRE) == 0) {
+	if (want_mi && __atomic_load_n(&mi_done, __ATOMIC_ACQUIRE) == 0) {
+		Class cls = objc_getClass("MIGlobalConfiguration");
+
+		if (cls != Nil) {
+			Method m = class_getInstanceMethod(cls,
+			    sel_registerName("systemAppsDirectory"));
+			int expected = 0;
+
+			if (m != NULL &&
+			    __atomic_compare_exchange_n(&mi_done, &expected, 1, false,
+			    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+				__atomic_store_n(&orig_sys_apps_dir,
+				    (get_id_fn)method_getImplementation(m),
+				    __ATOMIC_RELEASE);
+				method_setImplementation(m, (IMP)hk_system_apps_dir);
+				say("hakios: sb13: [%s] swizzled "
+				    "-[MIGlobalConfiguration systemAppsDirectory]\n",
+				    proc_name);
+			}
+		}
+	}
+
+	if (want_icons && __atomic_load_n(&icons_done, __ATOMIC_ACQUIRE) == 0) {
 		Class cls = objc_getClass("ISCompositor");
 
 		if (cls != Nil) {
@@ -481,6 +562,9 @@ hakios_sb13_init(void)
 
 	proc_name = (name != NULL && name[0] != '\0') ? name : "?";
 	want_sb = (name != NULL && strcmp(name, "SpringBoard") == 0);
+	want_icons = (name != NULL &&
+	    (strcmp(name, "SpringBoard") == 0 || strcmp(name, "iconservicesagent") == 0));
+	want_mi = (name != NULL && strcmp(name, "iconservicesagent") != 0);
 	say("hakios: sb13: loaded into %s (pid %d)\n", proc_name, getpid());
 	install_hooks();
 	if (!all_hooks_done()) {
