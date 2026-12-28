@@ -44,6 +44,14 @@ typedef id (*fallback_fn)(id, SEL, long);
 typedef id (*wall_cfg_fn)(id, SEL, long, unsigned long, long);
 typedef id (*scene_handle_fn)(id, SEL, id, id, id);
 typedef BOOL (*replace_item_fn)(id, SEL, id, id, id, unsigned long, id *, id *);
+typedef BOOL (*scan_bundle_fn)(id, SEL, id, id, id *);
+typedef void (*err_occ_fn)(id, SEL, id);
+typedef BOOL (*perform_gather_fn)(id, SEL, id *);
+typedef id (*ls_dict_fn)(id, SEL, id *);
+typedef void (*enum_apps_fn)(id, SEL, id, id);
+typedef void (*enum_dict_fn)(id, SEL, id, id);
+typedef void (*del_done_fn)(id, SEL, id);
+typedef unsigned int (*reg_record_fn)(id, SEL, void *, id *);
 typedef id (*alloc_fn)(Class, SEL);
 typedef id (*init_wall_fn)(id, SEL, long, long);
 typedef id (*autorelease_fn)(id, SEL);
@@ -60,6 +68,27 @@ typedef id (*file_url_fn)(Class, SEL, id, BOOL);
 typedef BOOL (*responds_fn)(id, SEL, SEL);
 
 #define MAX_CS_EVENTS 8
+#define MAX_LOG_ERRS 5
+
+struct err_rec {
+	char tag[24];
+	char who[64];
+	char dom[40];
+	long code;
+	char desc[120];
+};
+
+struct track_rec {
+	int scan_ok;
+	int scan_fail;
+	int sent_ok;
+	int sent_fail;
+	int rx;
+	int rx_err;
+	int reg_ok;
+	int reg_fail;
+	char reason[96];
+};
 
 struct cs_replace_rec {
 	int seq;
@@ -80,12 +109,22 @@ static bool want_sb;
 static bool want_icons;
 static bool want_mi;
 static bool want_lsd;
+static bool want_installd;
 static int icons_done;
 static int mi_done;
 static int wall_done;
 static int wall_cfg_done;
 static int scene_done;
 static int replace_done;
+static int id_scan1_done;
+static int id_scan2_done;
+static int id_erroc_done;
+static int id_gather_done;
+static int id_lsdict_done;
+static int id_enum_done;
+static int lsd_rx_done;
+static int lsd_done_done;
+static int lsd_reg_done;
 static int icons_hits;
 static int mi_hits;
 static int wall_fb_called;
@@ -100,11 +139,64 @@ static wall_cfg_fn orig_wall_cfg;
 static scene_handle_fn orig_scene_handle;
 static get_id_fn orig_sys_apps_dir;
 static replace_item_fn orig_replace_item;
+static scan_bundle_fn orig_scan_bundle;
+static scan_bundle_fn orig_scan_exec;
+static err_occ_fn orig_err_occurred;
+static perform_gather_fn orig_perform_gather;
+static ls_dict_fn orig_ls_dict;
+static enum_apps_fn orig_enum_apps;
+static enum_dict_fn orig_lsd_rx;
+static del_done_fn orig_lsd_done;
+static reg_record_fn orig_lsd_reg;
 static pthread_mutex_t cs_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t stat_lock = PTHREAD_MUTEX_INITIALIZER;
 static int cs_event_count;
 static int cs_event_total;
 static struct cs_replace_rec cs_events[MAX_CS_EVENTS];
 static char cs_saved_path[320];
+
+/* installd counters */
+static int id_enum_calls;
+static int id_gather_ok;
+static int id_gather_fail;
+static long id_sets[8];
+static int id_scan_ok;
+static int id_scan_fail;
+static int id_scan_app_ok;
+static int id_scan_app_fail;
+static int id_scan_pk_ok;
+static int id_scan_pk_fail;
+static int id_err_cb;
+static int id_sent_ok;
+static int id_sent_fail;
+static int id_sent_app;
+static int id_sent_appex;
+static int id_sent_other;
+static int id_err_cnt;
+static struct err_rec id_errs[MAX_LOG_ERRS];
+
+/* lsd counters */
+static int lsd_rx_total;
+static int lsd_rx_app;
+static int lsd_rx_appex;
+static int lsd_rx_other;
+static int lsd_rx_err;
+static int lsd_done_calls;
+static int lsd_done_err_flag;
+static char lsd_done_err_str[96];
+static int lsd_reg_ok;
+static int lsd_reg_fail;
+static int lsd_reg_app_ok;
+static int lsd_reg_app_fail;
+static int lsd_reg_pk_ok;
+static int lsd_reg_pk_fail;
+static int lsd_reg_oth_ok;
+static int lsd_reg_oth_fail;
+static int lsd_err_cnt;
+static struct err_rec lsd_errs[MAX_LOG_ERRS];
+
+/* per-app tracking: 0=Preferences, 1=Safari, 2=Camera */
+static struct track_rec trk[3];
 
 static int
 say_out(void)
@@ -147,23 +239,25 @@ say(const char *format, ...)
 }
 
 static bool
-has_csstore(const char *s)
+str_has_ci(const char *s, const char *pat)
 {
-	static const char pat[] = "csstore";
-
-	if (s == NULL) {
+	if (s == NULL || pat == NULL || pat[0] == '\0') {
 		return false;
 	}
 	for (size_t i = 0; s[i] != '\0'; i++) {
 		size_t j = 0;
 
 		while (pat[j] != '\0') {
-			char c = s[i + j];
+			char a = s[i + j];
+			char b = pat[j];
 
-			if (c >= 'A' && c <= 'Z') {
-				c = (char)(c - 'A' + 'a');
+			if (a >= 'A' && a <= 'Z') {
+				a = (char)(a - 'A' + 'a');
 			}
-			if (c != pat[j]) {
+			if (b >= 'A' && b <= 'Z') {
+				b = (char)(b - 'A' + 'a');
+			}
+			if (a != b) {
 				break;
 			}
 			j++;
@@ -173,6 +267,46 @@ has_csstore(const char *s)
 		}
 	}
 	return false;
+}
+
+static bool
+has_csstore(const char *s)
+{
+	return str_has_ci(s, "csstore");
+}
+
+static int
+tracked_idx(const char *bid, const char *path)
+{
+	if ((bid != NULL && strcmp(bid, "com.apple.Preferences") == 0) ||
+	    (path != NULL && str_has_ci(path, "/Preferences.app"))) {
+		return 0;
+	}
+	if ((bid != NULL && strcmp(bid, "com.apple.mobilesafari") == 0) ||
+	    (path != NULL && str_has_ci(path, "/MobileSafari.app"))) {
+		return 1;
+	}
+	if ((bid != NULL && strcmp(bid, "com.apple.camera") == 0) ||
+	    (path != NULL && str_has_ci(path, "/Camera.app"))) {
+		return 2;
+	}
+	return -1;
+}
+
+static int
+classify_kind(const char *path, const char *app_type)
+{
+	if ((path != NULL && str_has_ci(path, ".appex")) ||
+	    (app_type != NULL && str_has_ci(app_type, "Plugin"))) {
+		return 1; /* appex / plugin */
+	}
+	if ((path != NULL && str_has_ci(path, ".app")) ||
+	    (app_type != NULL &&
+	    (strcmp(app_type, "System") == 0 || strcmp(app_type, "User") == 0 ||
+	    strcmp(app_type, "Internal") == 0 || strcmp(app_type, "CoreServices") == 0))) {
+		return 2; /* app */
+	}
+	return 0;
 }
 
 static const char *
@@ -323,12 +457,498 @@ scan_fd_for_bytes(int fd, const char *needle)
 }
 
 static void
+extract_err_short(id err, char *dom_out, size_t dom_sz, long *code_out,
+    char *desc_out, size_t desc_sz)
+{
+	SEL resp_sel = sel_registerName("respondsToSelector:");
+	SEL dom_sel = sel_registerName("domain");
+	SEL code_sel = sel_registerName("code");
+	SEL desc_sel = sel_registerName("localizedDescription");
+
+	snprintf(dom_out, dom_sz, "%s", "(none)");
+	snprintf(desc_out, desc_sz, "%s", "(none)");
+	*code_out = 0;
+	if (err == nil) {
+		return;
+	}
+	if (((responds_fn)objc_msgSend)(err, resp_sel, dom_sel)) {
+		snprintf(dom_out, dom_sz, "%s", ns_cstr(((get_id_fn)objc_msgSend)(err, dom_sel)));
+	}
+	if (((responds_fn)objc_msgSend)(err, resp_sel, code_sel)) {
+		*code_out = ((get_long_fn)objc_msgSend)(err, code_sel);
+	}
+	if (((responds_fn)objc_msgSend)(err, resp_sel, desc_sel)) {
+		snprintf(desc_out, desc_sz, "%s", ns_cstr(((get_id_fn)objc_msgSend)(err, desc_sel)));
+	}
+	for (size_t i = 0; desc_out[i] != '\0'; i++) {
+		if (desc_out[i] == '\n' || desc_out[i] == '\r') {
+			desc_out[i] = ' ';
+		}
+	}
+}
+
+static void
+record_err_locked(struct err_rec *arr, int *cnt, const char *tag, const char *who, id err)
+{
+	if (*cnt >= MAX_LOG_ERRS) {
+		return;
+	}
+	struct err_rec *e = &arr[(*cnt)++];
+
+	snprintf(e->tag, sizeof(e->tag), "%s", tag != NULL ? tag : "?");
+	snprintf(e->who, sizeof(e->who), "%s", who != NULL ? who : "?");
+	extract_err_short(err, e->dom, sizeof(e->dom), &e->code, e->desc, sizeof(e->desc));
+}
+
+static void
+record_track_reason_locked(int idx, id err)
+{
+	if (idx < 0 || idx >= 3 || err == nil) {
+		return;
+	}
+	if (trk[idx].reason[0] != '\0') {
+		return;
+	}
+	char dom[40], desc[120];
+	long code = 0;
+
+	extract_err_short(err, dom, sizeof(dom), &code, desc, sizeof(desc));
+	snprintf(trk[idx].reason, sizeof(trk[idx].reason), "%s:%ld %.50s", dom, code, desc);
+}
+
+static const char *
+dict_str(id dict, const char *key)
+{
+	SEL resp_sel = sel_registerName("respondsToSelector:");
+	SEL obj_sel = sel_registerName("objectForKey:");
+	SEL str_sel = sel_registerName("stringWithUTF8String:");
+	SEL utf8_sel = sel_registerName("UTF8String");
+	Class str_cls = objc_getClass("NSString");
+
+	if (dict == nil || str_cls == Nil ||
+	    !((responds_fn)objc_msgSend)(dict, resp_sel, obj_sel) ||
+	    class_getClassMethod(str_cls, str_sel) == NULL) {
+		return NULL;
+	}
+	id k = ((str_utf8_fn)objc_msgSend)(str_cls, str_sel, key);
+
+	if (k == nil) {
+		return NULL;
+	}
+	id v = ((get_id_for_key_fn)objc_msgSend)(dict, obj_sel, k);
+
+	if (v == nil || !((responds_fn)objc_msgSend)(v, resp_sel, utf8_sel)) {
+		return NULL;
+	}
+	return ((get_cstr_fn)objc_msgSend)(v, utf8_sel);
+}
+
+static void
+bundle_info(id bundle, const char **bid_out, const char **path_out)
+{
+	SEL resp_sel = sel_registerName("respondsToSelector:");
+	SEL id_sel = sel_registerName("identifier");
+	SEL url_sel = sel_registerName("bundleURL");
+	SEL utf8_sel = sel_registerName("UTF8String");
+
+	*bid_out = NULL;
+	*path_out = NULL;
+	if (bundle == nil) {
+		return;
+	}
+	if (((responds_fn)objc_msgSend)(bundle, resp_sel, id_sel)) {
+		id s = ((get_id_fn)objc_msgSend)(bundle, id_sel);
+
+		if (s != nil && ((responds_fn)objc_msgSend)(s, resp_sel, utf8_sel)) {
+			*bid_out = ((get_cstr_fn)objc_msgSend)(s, utf8_sel);
+		}
+	}
+	if (((responds_fn)objc_msgSend)(bundle, resp_sel, url_sel)) {
+		id u = ((get_id_fn)objc_msgSend)(bundle, url_sel);
+
+		*path_out = url_to_cpath(u);
+	}
+}
+
+static BOOL
+hk_id_scan_common(scan_bundle_fn orig, const char *tag, id self, SEL _cmd,
+    id bundle, id container, id *err_out)
+{
+	id local_err = nil;
+	BOOL ok = orig != NULL ? orig(self, _cmd, bundle, container, &local_err) : NO;
+	const char *bid = NULL;
+	const char *path = NULL;
+
+	if (err_out != NULL) {
+		*err_out = local_err;
+	}
+	bundle_info(bundle, &bid, &path);
+	int kind = classify_kind(path, NULL);
+	int t = tracked_idx(bid, path);
+
+	pthread_mutex_lock(&stat_lock);
+	if (ok) {
+		id_scan_ok++;
+		if (kind == 1) {
+			id_scan_pk_ok++;
+		} else if (kind == 2) {
+			id_scan_app_ok++;
+		}
+		if (t >= 0) {
+			trk[t].scan_ok++;
+		}
+	} else {
+		id_scan_fail++;
+		if (kind == 1) {
+			id_scan_pk_fail++;
+		} else if (kind == 2) {
+			id_scan_app_fail++;
+		}
+		if (t >= 0) {
+			trk[t].scan_fail++;
+			record_track_reason_locked(t, local_err);
+		}
+		record_err_locked(id_errs, &id_err_cnt, tag,
+		    bid != NULL ? bid : (path != NULL ? path : "?"), local_err);
+	}
+	pthread_mutex_unlock(&stat_lock);
+	return ok;
+}
+
+static BOOL
+hk_id_scan_bundle(id self, SEL _cmd, id bundle, id container, id *err_out)
+{
+	return hk_id_scan_common(__atomic_load_n(&orig_scan_bundle, __ATOMIC_ACQUIRE),
+	    "scanB", self, _cmd, bundle, container, err_out);
+}
+
+static BOOL
+hk_id_scan_exec(id self, SEL _cmd, id bundle, id container, id *err_out)
+{
+	return hk_id_scan_common(__atomic_load_n(&orig_scan_exec, __ATOMIC_ACQUIRE),
+	    "scanE", self, _cmd, bundle, container, err_out);
+}
+
+static void
+hk_id_err_occurred(id self, SEL _cmd, id err)
+{
+	err_occ_fn orig = __atomic_load_n(&orig_err_occurred, __ATOMIC_ACQUIRE);
+
+	pthread_mutex_lock(&stat_lock);
+	id_err_cb++;
+	record_err_locked(id_errs, &id_err_cnt, "errCb", "-", err);
+	pthread_mutex_unlock(&stat_lock);
+	if (orig != NULL) {
+		orig(self, _cmd, err);
+	}
+}
+
+static BOOL
+hk_id_perform_gather(id self, SEL _cmd, id *err_out)
+{
+	perform_gather_fn orig = __atomic_load_n(&orig_perform_gather, __ATOMIC_ACQUIRE);
+	id local_err = nil;
+	BOOL ok = orig != NULL ? orig(self, _cmd, &local_err) : NO;
+
+	if (err_out != NULL) {
+		*err_out = local_err;
+	}
+	long cs = collection_count(self, "coreServices");
+	long sys = collection_count(self, "systemApps");
+	long usr = collection_count(self, "userApps");
+	long intr = collection_count(self, "internalApps");
+	long pk = collection_count(self, "pluginKitPlugins");
+	long vpn = collection_count(self, "vpnPlugins");
+	long fw = collection_count(self, "frameworks");
+	long ph = collection_count(self, "systemAppPlaceholders");
+
+	pthread_mutex_lock(&stat_lock);
+	if (ok) {
+		id_gather_ok++;
+	} else {
+		id_gather_fail++;
+		record_err_locked(id_errs, &id_err_cnt, "gather", "-", local_err);
+	}
+	id_sets[0] = cs;
+	id_sets[1] = sys;
+	id_sets[2] = usr;
+	id_sets[3] = intr;
+	id_sets[4] = pk;
+	id_sets[5] = vpn;
+	id_sets[6] = fw;
+	id_sets[7] = ph;
+	pthread_mutex_unlock(&stat_lock);
+	return ok;
+}
+
+static id
+hk_id_ls_dict(id self, SEL _cmd, id *err_out)
+{
+	ls_dict_fn orig = __atomic_load_n(&orig_ls_dict, __ATOMIC_ACQUIRE);
+	id local_err = nil;
+	id dict = orig != NULL ? orig(self, _cmd, &local_err) : nil;
+
+	if (err_out != NULL) {
+		*err_out = local_err;
+	}
+	const char *bid = NULL;
+	const char *path = NULL;
+	const char *atype = NULL;
+
+	if (dict != nil) {
+		bid = dict_str(dict, "CFBundleIdentifier");
+		path = dict_str(dict, "Path");
+		atype = dict_str(dict, "ApplicationType");
+	} else {
+		SEL resp_sel = sel_registerName("respondsToSelector:");
+		SEL b_sel = sel_registerName("bundle");
+
+		if (((responds_fn)objc_msgSend)(self, resp_sel, b_sel)) {
+			id b = ((get_id_fn)objc_msgSend)(self, b_sel);
+
+			bundle_info(b, &bid, &path);
+		}
+	}
+	int kind = classify_kind(path, atype);
+	int t = tracked_idx(bid, path);
+
+	pthread_mutex_lock(&stat_lock);
+	if (dict != nil) {
+		id_sent_ok++;
+		if (kind == 1) {
+			id_sent_appex++;
+		} else if (kind == 2) {
+			id_sent_app++;
+		} else {
+			id_sent_other++;
+		}
+		if (t >= 0) {
+			trk[t].sent_ok++;
+		}
+	} else {
+		id_sent_fail++;
+		if (t >= 0) {
+			trk[t].sent_fail++;
+			record_track_reason_locked(t, local_err);
+		}
+		record_err_locked(id_errs, &id_err_cnt, "lsDict",
+		    bid != NULL ? bid : (path != NULL ? path : "?"), local_err);
+	}
+	pthread_mutex_unlock(&stat_lock);
+	return dict;
+}
+
+static void
+hk_id_enum_apps(id self, SEL _cmd, id opts, id completion)
+{
+	enum_apps_fn orig = __atomic_load_n(&orig_enum_apps, __ATOMIC_ACQUIRE);
+
+	pthread_mutex_lock(&stat_lock);
+	id_enum_calls++;
+	pthread_mutex_unlock(&stat_lock);
+	if (orig != NULL) {
+		orig(self, _cmd, opts, completion);
+	}
+}
+
+static void
+hk_lsd_rx(id self, SEL _cmd, id dict, id err)
+{
+	enum_dict_fn orig = __atomic_load_n(&orig_lsd_rx, __ATOMIC_ACQUIRE);
+	const char *bid = dict_str(dict, "CFBundleIdentifier");
+	const char *path = dict_str(dict, "Path");
+	const char *atype = dict_str(dict, "ApplicationType");
+	int kind = classify_kind(path, atype);
+	int t = tracked_idx(bid, path);
+
+	pthread_mutex_lock(&stat_lock);
+	lsd_rx_total++;
+	if (kind == 1) {
+		lsd_rx_appex++;
+	} else if (kind == 2) {
+		lsd_rx_app++;
+	} else {
+		lsd_rx_other++;
+	}
+	if (err != nil) {
+		lsd_rx_err++;
+		record_err_locked(lsd_errs, &lsd_err_cnt, "rx",
+		    bid != NULL ? bid : (path != NULL ? path : "?"), err);
+	}
+	if (t >= 0) {
+		trk[t].rx++;
+		if (err != nil) {
+			trk[t].rx_err++;
+			record_track_reason_locked(t, err);
+		}
+	}
+	pthread_mutex_unlock(&stat_lock);
+	if (orig != NULL) {
+		orig(self, _cmd, dict, err);
+	}
+}
+
+static void
+hk_lsd_done(id self, SEL _cmd, id err)
+{
+	del_done_fn orig = __atomic_load_n(&orig_lsd_done, __ATOMIC_ACQUIRE);
+
+	pthread_mutex_lock(&stat_lock);
+	lsd_done_calls++;
+	if (err != nil) {
+		char dom[40], desc[120];
+		long code = 0;
+
+		lsd_done_err_flag = 1;
+		extract_err_short(err, dom, sizeof(dom), &code, desc, sizeof(desc));
+		snprintf(lsd_done_err_str, sizeof(lsd_done_err_str),
+		    "%s:%ld %.48s", dom, code, desc);
+		record_err_locked(lsd_errs, &lsd_err_cnt, "rxDone", "-", err);
+	}
+	pthread_mutex_unlock(&stat_lock);
+	if (orig != NULL) {
+		orig(self, _cmd, err);
+	}
+}
+
+static unsigned int
+hk_lsd_reg(id self, SEL _cmd, void *ctx, id *err_out)
+{
+	reg_record_fn orig = __atomic_load_n(&orig_lsd_reg, __ATOMIC_ACQUIRE);
+	id local_err = nil;
+	unsigned int unit = orig != NULL ? orig(self, _cmd, ctx, &local_err) : 0;
+
+	if (err_out != NULL) {
+		*err_out = local_err;
+	}
+	SEL resp_sel = sel_registerName("respondsToSelector:");
+	SEL id_sel = sel_registerName("identifier");
+	SEL ep_sel = sel_registerName("execPath");
+	SEL bc_sel = sel_registerName("bundleContainerURL");
+	SEL utf8_sel = sel_registerName("UTF8String");
+	const char *bid = NULL;
+	const char *path = NULL;
+
+	if (((responds_fn)objc_msgSend)(self, resp_sel, id_sel)) {
+		id s = ((get_id_fn)objc_msgSend)(self, id_sel);
+
+		if (s != nil && ((responds_fn)objc_msgSend)(s, resp_sel, utf8_sel)) {
+			bid = ((get_cstr_fn)objc_msgSend)(s, utf8_sel);
+		}
+	}
+	if (((responds_fn)objc_msgSend)(self, resp_sel, ep_sel)) {
+		id s = ((get_id_fn)objc_msgSend)(self, ep_sel);
+
+		if (s != nil && ((responds_fn)objc_msgSend)(s, resp_sel, utf8_sel)) {
+			path = ((get_cstr_fn)objc_msgSend)(s, utf8_sel);
+		}
+	}
+	if (path == NULL && ((responds_fn)objc_msgSend)(self, resp_sel, bc_sel)) {
+		path = url_to_cpath(((get_id_fn)objc_msgSend)(self, bc_sel));
+	}
+	int kind = classify_kind(path, NULL);
+	int t = tracked_idx(bid, path);
+
+	pthread_mutex_lock(&stat_lock);
+	if (unit != 0) {
+		lsd_reg_ok++;
+		if (kind == 1) {
+			lsd_reg_pk_ok++;
+		} else if (kind == 2) {
+			lsd_reg_app_ok++;
+		} else {
+			lsd_reg_oth_ok++;
+		}
+		if (t >= 0) {
+			trk[t].reg_ok++;
+		}
+	} else {
+		lsd_reg_fail++;
+		if (kind == 1) {
+			lsd_reg_pk_fail++;
+		} else if (kind == 2) {
+			lsd_reg_app_fail++;
+		} else {
+			lsd_reg_oth_fail++;
+		}
+		if (t >= 0) {
+			trk[t].reg_fail++;
+			record_track_reason_locked(t, local_err);
+		}
+		record_err_locked(lsd_errs, &lsd_err_cnt, "reg",
+		    bid != NULL ? bid : (path != NULL ? path : "?"), local_err);
+	}
+	pthread_mutex_unlock(&stat_lock);
+	return unit;
+}
+
+static void
+log_installd_report(void)
+{
+	struct err_rec errs[MAX_LOG_ERRS];
+	struct track_rec tcopy[3];
+	long sets[8];
+	int ec, en, go, gf, so, sf, sao, saf, spo, spf, ecb;
+	int sto, stf, sta, stp, stoth;
+
+	pthread_mutex_lock(&stat_lock);
+	en = id_enum_calls;
+	go = id_gather_ok;
+	gf = id_gather_fail;
+	memcpy(sets, id_sets, sizeof(sets));
+	so = id_scan_ok;
+	sf = id_scan_fail;
+	sao = id_scan_app_ok;
+	saf = id_scan_app_fail;
+	spo = id_scan_pk_ok;
+	spf = id_scan_pk_fail;
+	ecb = id_err_cb;
+	sto = id_sent_ok;
+	stf = id_sent_fail;
+	sta = id_sent_app;
+	stp = id_sent_appex;
+	stoth = id_sent_other;
+	ec = id_err_cnt;
+	memcpy(errs, id_errs, (size_t)ec * sizeof(errs[0]));
+	memcpy(tcopy, trk, sizeof(tcopy));
+	pthread_mutex_unlock(&stat_lock);
+
+	say("hakios: sb13: [installd t=150s] hooks(sc1=%d sc2=%d ec=%d g=%d ld=%d en=%d) "
+	    "enum=%d gather=%d/%d sets(cs=%ld sys=%ld usr=%ld int=%ld pk=%ld vpn=%ld fw=%ld ph=%ld)\n",
+	    __atomic_load_n(&id_scan1_done, __ATOMIC_RELAXED),
+	    __atomic_load_n(&id_scan2_done, __ATOMIC_RELAXED),
+	    __atomic_load_n(&id_erroc_done, __ATOMIC_RELAXED),
+	    __atomic_load_n(&id_gather_done, __ATOMIC_RELAXED),
+	    __atomic_load_n(&id_lsdict_done, __ATOMIC_RELAXED),
+	    __atomic_load_n(&id_enum_done, __ATOMIC_RELAXED),
+	    en, go, gf,
+	    sets[0], sets[1], sets[2], sets[3], sets[4], sets[5], sets[6], sets[7]);
+	say("hakios: sb13: [installd t=150s] scan(ok=%d fail=%d app=%d/%d pk=%d/%d) err_cb=%d "
+	    "sent(ok=%d fail=%d app=%d appex=%d oth=%d)\n",
+	    so, sf, sao, saf, spo, spf, ecb, sto, stf, sta, stp, stoth);
+	say("hakios: sb13: [installd t=150s] track "
+	    "prefs(sc=%d/%d s=%d/%d r=[%s]) safari(sc=%d/%d s=%d/%d r=[%s]) cam(sc=%d/%d s=%d/%d r=[%s])\n",
+	    tcopy[0].scan_ok, tcopy[0].scan_fail, tcopy[0].sent_ok, tcopy[0].sent_fail, tcopy[0].reason,
+	    tcopy[1].scan_ok, tcopy[1].scan_fail, tcopy[1].sent_ok, tcopy[1].sent_fail, tcopy[1].reason,
+	    tcopy[2].scan_ok, tcopy[2].scan_fail, tcopy[2].sent_ok, tcopy[2].sent_fail, tcopy[2].reason);
+	for (int i = 0; i < ec; i++) {
+		say("hakios: sb13: [installd t=150s] err#%d [%s] who=[%s] %s:%ld [%s]\n",
+		    i + 1, errs[i].tag, errs[i].who, errs[i].dom, errs[i].code, errs[i].desc);
+	}
+}
+
+static void
 log_lsd_csstore_report(void)
 {
 	char path[320];
 	int count;
 	int total;
 	struct cs_replace_rec recs[MAX_CS_EVENTS];
+	struct err_rec errs[MAX_LOG_ERRS];
+	struct track_rec tcopy[3];
+	int rxt, rxa, rxp, rxo, rxe, dc, deflag, ec;
+	int rgo, rgf, rgao, rgaf, rgpo, rgpf, rgoo, rgof;
+	char destr[96];
 
 	pthread_mutex_lock(&cs_lock);
 	snprintf(path, sizeof(path), "%s", cs_saved_path);
@@ -336,6 +956,46 @@ log_lsd_csstore_report(void)
 	total = cs_event_total;
 	memcpy(recs, cs_events, (size_t)count * sizeof(recs[0]));
 	pthread_mutex_unlock(&cs_lock);
+
+	pthread_mutex_lock(&stat_lock);
+	rxt = lsd_rx_total;
+	rxa = lsd_rx_app;
+	rxp = lsd_rx_appex;
+	rxo = lsd_rx_other;
+	rxe = lsd_rx_err;
+	dc = lsd_done_calls;
+	deflag = lsd_done_err_flag;
+	snprintf(destr, sizeof(destr), "%s", lsd_done_err_str);
+	rgo = lsd_reg_ok;
+	rgf = lsd_reg_fail;
+	rgao = lsd_reg_app_ok;
+	rgaf = lsd_reg_app_fail;
+	rgpo = lsd_reg_pk_ok;
+	rgpf = lsd_reg_pk_fail;
+	rgoo = lsd_reg_oth_ok;
+	rgof = lsd_reg_oth_fail;
+	ec = lsd_err_cnt;
+	memcpy(errs, lsd_errs, (size_t)ec * sizeof(errs[0]));
+	memcpy(tcopy, trk, sizeof(tcopy));
+	pthread_mutex_unlock(&stat_lock);
+
+	say("hakios: sb13: [lsd t=150s] hooks(rx=%d dn=%d rg=%d) "
+	    "rx(tot=%d app=%d appex=%d oth=%d err=%d done=%d derr=%d[%s])\n",
+	    __atomic_load_n(&lsd_rx_done, __ATOMIC_RELAXED),
+	    __atomic_load_n(&lsd_done_done, __ATOMIC_RELAXED),
+	    __atomic_load_n(&lsd_reg_done, __ATOMIC_RELAXED),
+	    rxt, rxa, rxp, rxo, rxe, dc, deflag, deflag ? destr : "-");
+	say("hakios: sb13: [lsd t=150s] reg(ok=%d fail=%d app=%d/%d pk=%d/%d oth=%d/%d)\n",
+	    rgo, rgf, rgao, rgaf, rgpo, rgpf, rgoo, rgof);
+	say("hakios: sb13: [lsd t=150s] track "
+	    "prefs(rx=%d rg=%d/%d r=[%s]) safari(rx=%d rg=%d/%d r=[%s]) cam(rx=%d rg=%d/%d r=[%s])\n",
+	    tcopy[0].rx, tcopy[0].reg_ok, tcopy[0].reg_fail, tcopy[0].reason,
+	    tcopy[1].rx, tcopy[1].reg_ok, tcopy[1].reg_fail, tcopy[1].reason,
+	    tcopy[2].rx, tcopy[2].reg_ok, tcopy[2].reg_fail, tcopy[2].reason);
+	for (int i = 0; i < ec; i++) {
+		say("hakios: sb13: [lsd t=150s] err#%d [%s] who=[%s] %s:%ld [%s]\n",
+		    i + 1, errs[i].tag, errs[i].who, errs[i].dom, errs[i].code, errs[i].desc);
+	}
 
 	say("hakios: sb13: [lsd t=150s] csstore replace_total=%d recorded=%d\n",
 	    total, count);
@@ -635,6 +1295,9 @@ status_thread(void *arg)
 	if (want_lsd) {
 		log_lsd_csstore_report();
 	}
+	if (want_installd) {
+		log_installd_report();
+	}
 	return NULL;
 }
 
@@ -773,7 +1436,20 @@ all_hooks_done(void)
 	if (want_mi && __atomic_load_n(&mi_done, __ATOMIC_ACQUIRE) == 0) {
 		return false;
 	}
-	if (want_lsd && __atomic_load_n(&replace_done, __ATOMIC_ACQUIRE) == 0) {
+	if (want_lsd &&
+	    (__atomic_load_n(&replace_done, __ATOMIC_ACQUIRE) == 0 ||
+	    __atomic_load_n(&lsd_rx_done, __ATOMIC_ACQUIRE) == 0 ||
+	    __atomic_load_n(&lsd_done_done, __ATOMIC_ACQUIRE) == 0 ||
+	    __atomic_load_n(&lsd_reg_done, __ATOMIC_ACQUIRE) == 0)) {
+		return false;
+	}
+	if (want_installd &&
+	    (__atomic_load_n(&id_scan1_done, __ATOMIC_ACQUIRE) == 0 ||
+	    __atomic_load_n(&id_scan2_done, __ATOMIC_ACQUIRE) == 0 ||
+	    __atomic_load_n(&id_erroc_done, __ATOMIC_ACQUIRE) == 0 ||
+	    __atomic_load_n(&id_gather_done, __ATOMIC_ACQUIRE) == 0 ||
+	    __atomic_load_n(&id_lsdict_done, __ATOMIC_ACQUIRE) == 0 ||
+	    __atomic_load_n(&id_enum_done, __ATOMIC_ACQUIRE) == 0)) {
 		return false;
 	}
 	if (!want_sb) {
@@ -844,6 +1520,170 @@ install_hooks(void)
 				say("hakios: sb13: [%s] swizzled "
 				    "-[NSFileManager replaceItemAtURL:withItemAtURL:...]\n",
 				    proc_name);
+			}
+		}
+	}
+
+	if (want_lsd && __atomic_load_n(&lsd_rx_done, __ATOMIC_ACQUIRE) == 0) {
+		Class cls = objc_getClass("MIInstallerClient");
+
+		if (cls != Nil) {
+			Method m = class_getInstanceMethod(cls,
+			    sel_registerName("enumerateAppDictionary:error:"));
+			int expected = 0;
+
+			if (m != NULL &&
+			    __atomic_compare_exchange_n(&lsd_rx_done, &expected, 1, false,
+			    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+				__atomic_store_n(&orig_lsd_rx,
+				    (enum_dict_fn)method_getImplementation(m),
+				    __ATOMIC_RELEASE);
+				method_setImplementation(m, (IMP)hk_lsd_rx);
+				say("hakios: sb13: [%s] swizzled -[MIInstallerClient enumerateAppDictionary:error:]\n",
+				    proc_name);
+			}
+		}
+	}
+
+	if (want_lsd && __atomic_load_n(&lsd_done_done, __ATOMIC_ACQUIRE) == 0) {
+		Class cls = objc_getClass("MIInstallerClient");
+
+		if (cls != Nil) {
+			Method m = class_getInstanceMethod(cls,
+			    sel_registerName("delegateMessageDeliveryCompleteWithError:"));
+			int expected = 0;
+
+			if (m != NULL &&
+			    __atomic_compare_exchange_n(&lsd_done_done, &expected, 1, false,
+			    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+				__atomic_store_n(&orig_lsd_done,
+				    (del_done_fn)method_getImplementation(m),
+				    __ATOMIC_RELEASE);
+				method_setImplementation(m, (IMP)hk_lsd_done);
+				say("hakios: sb13: [%s] swizzled -[MIInstallerClient delegateMessageDeliveryCompleteWithError:]\n",
+				    proc_name);
+			}
+		}
+	}
+
+	if (want_lsd && __atomic_load_n(&lsd_reg_done, __ATOMIC_ACQUIRE) == 0) {
+		Class cls = objc_getClass("LSBundleRecordBuilder");
+
+		if (cls != Nil) {
+			Method m = class_getInstanceMethod(cls,
+			    sel_registerName("registerBundleRecord:error:"));
+			int expected = 0;
+
+			if (m != NULL &&
+			    __atomic_compare_exchange_n(&lsd_reg_done, &expected, 1, false,
+			    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+				__atomic_store_n(&orig_lsd_reg,
+				    (reg_record_fn)method_getImplementation(m),
+				    __ATOMIC_RELEASE);
+				method_setImplementation(m, (IMP)hk_lsd_reg);
+				say("hakios: sb13: [%s] swizzled -[LSBundleRecordBuilder registerBundleRecord:error:]\n",
+				    proc_name);
+			}
+		}
+	}
+
+	if (want_installd) {
+		Class gcls = objc_getClass("MILaunchServicesDatabaseGatherer");
+
+		if (gcls != Nil) {
+			if (__atomic_load_n(&id_scan1_done, __ATOMIC_ACQUIRE) == 0) {
+				Method m = class_getInstanceMethod(gcls,
+				    sel_registerName("_scanBundle:inBundleContainer:withError:"));
+				int expected = 0;
+
+				if (m != NULL &&
+				    __atomic_compare_exchange_n(&id_scan1_done, &expected, 1, false,
+				    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+					__atomic_store_n(&orig_scan_bundle,
+					    (scan_bundle_fn)method_getImplementation(m),
+					    __ATOMIC_RELEASE);
+					method_setImplementation(m, (IMP)hk_id_scan_bundle);
+				}
+			}
+			if (__atomic_load_n(&id_scan2_done, __ATOMIC_ACQUIRE) == 0) {
+				Method m = class_getInstanceMethod(gcls,
+				    sel_registerName("scanExecutableBundle:inContainer:withError:"));
+				int expected = 0;
+
+				if (m != NULL &&
+				    __atomic_compare_exchange_n(&id_scan2_done, &expected, 1, false,
+				    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+					__atomic_store_n(&orig_scan_exec,
+					    (scan_bundle_fn)method_getImplementation(m),
+					    __ATOMIC_RELEASE);
+					method_setImplementation(m, (IMP)hk_id_scan_exec);
+				}
+			}
+			if (__atomic_load_n(&id_erroc_done, __ATOMIC_ACQUIRE) == 0) {
+				Method m = class_getInstanceMethod(gcls,
+				    sel_registerName("errorOccurred:"));
+				int expected = 0;
+
+				if (m != NULL &&
+				    __atomic_compare_exchange_n(&id_erroc_done, &expected, 1, false,
+				    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+					__atomic_store_n(&orig_err_occurred,
+					    (err_occ_fn)method_getImplementation(m),
+					    __ATOMIC_RELEASE);
+					method_setImplementation(m, (IMP)hk_id_err_occurred);
+				}
+			}
+			if (__atomic_load_n(&id_gather_done, __ATOMIC_ACQUIRE) == 0) {
+				Method m = class_getInstanceMethod(gcls,
+				    sel_registerName("performGatherWithError:"));
+				int expected = 0;
+
+				if (m != NULL &&
+				    __atomic_compare_exchange_n(&id_gather_done, &expected, 1, false,
+				    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+					__atomic_store_n(&orig_perform_gather,
+					    (perform_gather_fn)method_getImplementation(m),
+					    __ATOMIC_RELEASE);
+					method_setImplementation(m, (IMP)hk_id_perform_gather);
+				}
+			}
+		}
+
+		if (__atomic_load_n(&id_lsdict_done, __ATOMIC_ACQUIRE) == 0) {
+			Class icls = objc_getClass("MIInstalledInfoGatherer");
+
+			if (icls != Nil) {
+				Method m = class_getInstanceMethod(icls,
+				    sel_registerName("launchServicesDictionaryWithError:"));
+				int expected = 0;
+
+				if (m != NULL &&
+				    __atomic_compare_exchange_n(&id_lsdict_done, &expected, 1, false,
+				    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+					__atomic_store_n(&orig_ls_dict,
+					    (ls_dict_fn)method_getImplementation(m),
+					    __ATOMIC_RELEASE);
+					method_setImplementation(m, (IMP)hk_id_ls_dict);
+				}
+			}
+		}
+
+		if (__atomic_load_n(&id_enum_done, __ATOMIC_ACQUIRE) == 0) {
+			Class ccls = objc_getClass("MIClientConnection");
+
+			if (ccls != Nil) {
+				Method m = class_getInstanceMethod(ccls,
+				    sel_registerName("enumerateInstalledAppsWithOptions:completion:"));
+				int expected = 0;
+
+				if (m != NULL &&
+				    __atomic_compare_exchange_n(&id_enum_done, &expected, 1, false,
+				    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+					__atomic_store_n(&orig_enum_apps,
+					    (enum_apps_fn)method_getImplementation(m),
+					    __ATOMIC_RELEASE);
+					method_setImplementation(m, (IMP)hk_id_enum_apps);
+				}
 			}
 		}
 	}
@@ -941,6 +1781,7 @@ hakios_sb13_init(void)
 	    (strcmp(name, "SpringBoard") == 0 || strcmp(name, "iconservicesagent") == 0));
 	want_mi = (name != NULL && strcmp(name, "iconservicesagent") != 0);
 	want_lsd = (name != NULL && strcmp(name, "lsd") == 0);
+	want_installd = (name != NULL && strcmp(name, "installd") == 0);
 	say("hakios: sb13: loaded into %s (pid %d)\n", proc_name, getpid());
 	install_hooks();
 	if (!all_hooks_done()) {
