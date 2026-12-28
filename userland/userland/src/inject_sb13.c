@@ -26,6 +26,7 @@
  */
 #include <dirent.h>
 #include <dispatch/dispatch.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
@@ -2322,6 +2323,45 @@ install_hooks(void)
 }
 
 static void
+apply_ax_overrides(__unused void *ctx)
+{
+	typedef BOOL (*ax_bool_fn)(void);
+	ax_bool_fn rt_fn = (ax_bool_fn)dlsym(RTLD_DEFAULT,
+	    "UIAccessibilityIsReduceTransparencyEnabled");
+	ax_bool_fn rm_fn = (ax_bool_fn)dlsym(RTLD_DEFAULT,
+	    "UIAccessibilityIsReduceMotionEnabled");
+	BOOL rt_before = rt_fn != NULL ? rt_fn() : NO;
+	BOOL rm_before = rm_fn != NULL ? rm_fn() : NO;
+	Class ax_cls = objc_getClass("AccessibilitySupportOverrides");
+	Class num_cls = objc_getClass("NSNumber");
+	BOOL applied = NO;
+
+	if (ax_cls != Nil && num_cls != Nil) {
+		id shared = ((id (*)(id, SEL))objc_msgSend)(
+		    (id)ax_cls, sel_registerName("shared"));
+		id yes = ((id (*)(id, SEL, BOOL))objc_msgSend)(
+		    (id)num_cls, sel_registerName("numberWithBool:"), YES);
+
+		if (shared != nil && yes != nil) {
+			((void (*)(id, SEL, id))objc_msgSend)(
+			    shared, sel_registerName("setReduceTransparency:"), yes);
+			((void (*)(id, SEL, id))objc_msgSend)(
+			    shared, sel_registerName("setReduceMotion:"), yes);
+			applied = YES;
+		}
+	}
+	BOOL rt_after = rt_fn != NULL ? rt_fn() : NO;
+	BOOL rm_after = rm_fn != NULL ? rm_fn() : NO;
+
+	say("hakios: sb13: [%s] ax overrides applied=%s "
+	    "reduceTransparency(%d->%d) reduceMotion(%d->%d) syms(%d,%d)\n",
+	    proc_name, applied ? "YES" : "NO",
+	    rt_before ? 1 : 0, rt_after ? 1 : 0,
+	    rm_before ? 1 : 0, rm_after ? 1 : 0,
+	    rt_fn != NULL ? 1 : 0, rm_fn != NULL ? 1 : 0);
+}
+
+static void
 on_add_image(const struct mach_header *mh, intptr_t vmaddr_slide)
 {
 	if (all_hooks_done()) {
@@ -2353,6 +2393,7 @@ hakios_sb13_init(void)
 		pthread_detach(thread);
 	}
 	if (want_sb) {
+		dispatch_async_f(dispatch_get_main_queue(), NULL, apply_ax_overrides);
 		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 90LL * NSEC_PER_SEC),
 		    dispatch_get_main_queue(), (void *)(intptr_t)90, log_sb_snapshot);
 		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 150LL * NSEC_PER_SEC),
