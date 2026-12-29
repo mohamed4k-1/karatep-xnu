@@ -30,6 +30,7 @@
 #include "cache.h"
 #include "karatep_a5xx_fw.h"
 #include "kernel.h"
+#include "smmu.h"
 
 extern void loader_log_line(const char *line);
 
@@ -1481,7 +1482,7 @@ hakios_karatep_sdhci_init(void)
 }
 
 /*
- * P3.4: Adreno 505 (MSM8937) bring-up probe, CP_MEM_WRITE fence & CP_BLIT copy.
+ * P3.5: Adreno 505 (MSM8937) bring-up probe, CP_BLIT & SMMU CB0 test.
  * Boot-arg a5xx=<mode> (default 0 = off):
  *   1: enable OXILI/BIMC clocks (incl. gcc_bimc_gfx_clk 0x59034) and read gpu@1c00000
  *   2: mode 1 + enable smmu_cfg and read smmu@1c40000 (after GPU reads)
@@ -1491,7 +1492,9 @@ hakios_karatep_sdhci_init(void)
  *      CP_ME_INIT + CP_NOP + CP_MEM_WRITE(0xCAFE5050) and poll fence + RPTR
  *   6: mode 5 + 64x64 RB5_R8G8B8A8_UNORM CP_BLIT (BLIT_OP_COPY) + CACHE_FLUSH_TS
  *      and CPU pixel verification (RB/CCU/UCHE/VBIF end-to-end)
- * Verified offsets from msm8937.dtsi, gcc-msm8917.c, a5xx_gpu.c,
+ *   7: probe smmu@1c40000 GR0 (SMR0/S2CR0), GR1 (CBAR0/CBA2R0), and CB0
+ *      writability reversibly (keeps sCR0.CLIENTPD=1 bypass enabled)
+ * Verified offsets from msm8937.dtsi, gcc-msm8917.c, a5xx_gpu.c, smmu.h,
  * torvalds/linux a5xx.xml, adreno_pm4.xml, and mesa-22.3.0 fd5_blitter.c.
  */
 #define A5XX_GPU_BASE                   0x01c00000ULL
@@ -1515,11 +1518,8 @@ hakios_karatep_sdhci_init(void)
 #define GDSC_SW_COLLAPSE                (1u << 0)
 #define GDSC_PWR_ON                     (1u << 31)
 
-/* Adreno SMMUv2 registers (offset from A5XX_SMMU_BASE) */
-#define SMMU_SCR0                       0x0000u
-#define SMMU_IDR0                       0x0020u
-#define SMMU_IDR1                       0x0024u
-#define SMMU_IDR7                       0x003cu
+/* Adreno SMMUv2 IDR7 offset (other GR0/GR1/CB offsets come from smmu.h) */
+#define A5XX_SMMU_IDR7                  0x003cu
 
 /* A5xx registers (byte offsets = torvalds/linux a5xx.xml word offset * 4) */
 #define A5XX_RBBM_INTERFACE_HANG_INT_CNTL (0x002fu * 4u)
@@ -2096,6 +2096,93 @@ a5xx_p33_fence_test(vm_offset_t gpu_va, bool run_blit)
 	__asm__ volatile ("dsb sy" ::: "memory");
 }
 
+static void
+a5xx_smmu_rw_test(vm_offset_t smmu_va, uint32_t off, uint32_t test_val, const char *label)
+{
+	char line[160];
+	uint32_t orig = a5xx_log_r32(smmu_va, off, label);
+
+	snprintf(line, sizeof(line), "a5xx: write %s (0x%x) 0x%08x -> 0x%08x\n",
+	    label, off, orig, test_val);
+	klog_msg(line);
+	__asm__ volatile ("dsb sy" ::: "memory");
+	mmio_w32(smmu_va, off, test_val);
+	__asm__ volatile ("dsb sy" ::: "memory");
+	uint32_t got = mmio_r32(smmu_va, off);
+	__asm__ volatile ("dsb sy" ::: "memory");
+	snprintf(line, sizeof(line), "a5xx: verify %s (0x%x) got=0x%08x want=0x%08x (%s)\n",
+	    label, off, got, test_val, (got == test_val) ? "WRITABLE" : "MASKED/RO");
+	klog_msg(line);
+	__asm__ volatile ("dsb sy" ::: "memory");
+	mmio_w32(smmu_va, off, orig);
+	__asm__ volatile ("dsb sy" ::: "memory");
+}
+
+static void
+a5xx_p35_smmu_cb0_probe(vm_offset_t gcc_va, vm_offset_t smmu_va)
+{
+	char line[160];
+
+	klog_msg("a5xx: P3.5 SMMU GR0/GR1/CB0 reversible writability probe (CLIENTPD stays 1)\n");
+	if (!a5xx_cbcr_on(gcc_va, GCC_SMMU_CFG_EN_REG, GCC_SMMU_CFG_EN_BIT,
+	    GCC_SMMU_CFG_HALT_REG, "smmu_cfg")) {
+		klog_msg("a5xx: P3.5 smmu_cfg clk OFF; stopping safely\n");
+		return;
+	}
+	uint32_t scr0 = a5xx_log_r32(smmu_va, SMMU_SCR0, "smmu.sCR0");
+	(void)a5xx_log_r32(smmu_va, SMMU_IDR0, "smmu.IDR0");
+	uint32_t idr1 = a5xx_log_r32(smmu_va, SMMU_IDR1, "smmu.IDR1");
+	(void)a5xx_log_r32(smmu_va, A5XX_SMMU_IDR7, "smmu.IDR7");
+	(void)a5xx_log_r32(smmu_va, SMMU_SGFSR, "smmu.SGFSR");
+	(void)a5xx_log_r32(smmu_va, SMMU_SGFSYNR1, "smmu.SGFSYNR1");
+
+	uint32_t pg = (idr1 & (1u << 31)) ? 0x10000u : 0x1000u;
+	uint32_t npg = 1u << (((idr1 >> 28) & 7u) + 1u);
+	uint32_t gr1_off = pg;
+	uint32_t cb0_off = pg * npg;
+	snprintf(line, sizeof(line),
+	    "a5xx: P3.5 layout pg=0x%x npg=%u gr1=0x%x cb0=0x%x numcb=%u scr0=0x%08x\n",
+	    pg, npg, gr1_off, cb0_off, idr1 & 0xffu, scr0);
+	klog_msg(line);
+	__asm__ volatile ("dsb sy" ::: "memory");
+
+	if (cb0_off + 0x100u > A5XX_SMMU_SIZE || gr1_off + 0x810u > cb0_off) {
+		klog_msg("a5xx: P3.5 computed SMMU layout out of range; stopping safely\n");
+		return;
+	}
+
+	/* Snapshot all 4 SMR/S2CR/CBAR/CBA2R slots as firmware left them. */
+	for (uint32_t i = 0; i < 4u; i++) {
+		snprintf(line, sizeof(line),
+		    "a5xx: P3.5 slot%u smr=0x%08x s2cr=0x%08x cbar=0x%08x cba2r=0x%08x\n",
+		    i,
+		    mmio_r32(smmu_va, SMMU_SMR(i)),
+		    mmio_r32(smmu_va, SMMU_S2CR(i)),
+		    mmio_r32(smmu_va, gr1_off + SMMU_CBAR(i)),
+		    mmio_r32(smmu_va, gr1_off + SMMU_CBA2R(i)));
+		klog_msg(line);
+		__asm__ volatile ("dsb sy" ::: "memory");
+	}
+
+	/* Reversible global register write tests (S2CR uses BYPASS type=1 for safety). */
+	a5xx_smmu_rw_test(smmu_va, SMMU_SMR(0), 0x80000000u, "smmu.SMR0");
+	a5xx_smmu_rw_test(smmu_va, SMMU_S2CR(0), (1u << 16), "smmu.S2CR0");
+	a5xx_smmu_rw_test(smmu_va, gr1_off + SMMU_CBAR(0), SMMU_CBAR_STAGE_1, "smmu.CBAR0");
+	a5xx_smmu_rw_test(smmu_va, gr1_off + SMMU_CBA2R(0), SMMU_CBA2R_64_BIT, "smmu.CBA2R0");
+
+	/* Snapshot CB0 and test MAIR0/TCR/TCR2 writability (SCTLR stays untouched/off). */
+	(void)a5xx_log_r32(smmu_va, cb0_off + SMMU_CB_SCTLR, "cb0.SCTLR");
+	(void)a5xx_log_r32(smmu_va, cb0_off + SMMU_CB_TTBR0, "cb0.TTBR0_LO");
+	(void)a5xx_log_r32(smmu_va, cb0_off + SMMU_CB_TTBR0 + 4u, "cb0.TTBR0_HI");
+	(void)a5xx_log_r32(smmu_va, cb0_off + SMMU_CB_FSR, "cb0.FSR");
+	(void)a5xx_log_r32(smmu_va, cb0_off + SMMU_CB_FSYNR0, "cb0.FSYNR0");
+
+	a5xx_smmu_rw_test(smmu_va, cb0_off + SMMU_CB_MAIR0, SMMU_MAIR0, "cb0.MAIR0");
+	a5xx_smmu_rw_test(smmu_va, cb0_off + SMMU_CB_TCR, SMMU_TCR_39_BITS, "cb0.TCR");
+	a5xx_smmu_rw_test(smmu_va, cb0_off + SMMU_CB_TCR2, SMMU_TCR2, "cb0.TCR2");
+	klog_msg("a5xx: P3.5 SMMU CB0 probe complete\n");
+}
+
 void hakios_karatep_a5xx_init(void);
 void
 hakios_karatep_a5xx_init(void)
@@ -2106,11 +2193,12 @@ hakios_karatep_a5xx_init(void)
 	if (!PE_parse_boot_argn("a5xx", &mode, sizeof(mode)) || mode == 0) {
 		return;
 	}
-	bool probe_smmu = (mode == 2 || mode == 4);
+	bool probe_smmu = (mode == 2 || mode == 4 || mode == 7);
 	bool test_untrust = (mode == 3 || mode == 4);
 	snprintf(line, sizeof(line),
-	    "a5xx: P3.4 Adreno 505 probe (a5xx=%u smmu=%d untrust=%d fence=%d blit=%d)\n",
-	    mode, probe_smmu ? 1 : 0, test_untrust ? 1 : 0, mode >= 5 ? 1 : 0, mode == 6 ? 1 : 0);
+	    "a5xx: P3.5 Adreno 505 probe (a5xx=%u smmu=%d untrust=%d fence=%d blit=%d cb0=%d)\n",
+	    mode, probe_smmu ? 1 : 0, test_untrust ? 1 : 0,
+	    (mode == 5 || mode == 6) ? 1 : 0, mode == 6 ? 1 : 0, mode == 7 ? 1 : 0);
 	klog_msg(line);
 	__asm__ volatile ("dsb sy" ::: "memory");
 
@@ -2168,6 +2256,14 @@ hakios_karatep_a5xx_init(void)
 		klog_msg(mode == 6 ? "a5xx: P3.4 probe complete\n" : "a5xx: P3.3 probe complete\n");
 		return;
 	}
+	if (mode == 7) {
+		if (!bimc_gfx_clk) {
+			klog_msg("a5xx: P3.5 bimc_gfx clk OFF; skipping SMMU CB0 probe safely\n");
+		} else {
+			a5xx_p35_smmu_cb0_probe(gcc_va, smmu_va);
+		}
+		return;
+	}
 
 	/* Note: a5xx.xml has no RBBM_CHIP_ID register; A505 identity comes from DT/fuses. */
 	uint32_t ao_lo1 = a5xx_log_r32(gpu_va, A5XX_RBBM_ALWAYSON_COUNTER_LO, "gpu.alwayson_lo1");
@@ -2209,7 +2305,7 @@ hakios_karatep_a5xx_init(void)
 				(void)a5xx_log_r32(smmu_va, SMMU_SCR0, "smmu.sCR0");
 				(void)a5xx_log_r32(smmu_va, SMMU_IDR0, "smmu.IDR0");
 				(void)a5xx_log_r32(smmu_va, SMMU_IDR1, "smmu.IDR1");
-				(void)a5xx_log_r32(smmu_va, SMMU_IDR7, "smmu.IDR7");
+				(void)a5xx_log_r32(smmu_va, A5XX_SMMU_IDR7, "smmu.IDR7");
 			} else {
 				klog_msg("a5xx: smmu_cfg clk OFF; skipping SMMU reads\n");
 			}
