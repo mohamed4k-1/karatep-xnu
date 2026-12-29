@@ -1476,12 +1476,14 @@ hakios_karatep_sdhci_init(void)
 }
 
 /*
- * P3.1b: Adreno 505 (MSM8937) read-only bring-up probe.
- * Enabled only when boot-arg a5xx=1 (GPU only, skips SMMU) or a5xx=2
- * (also enables smmu_cfg and probes smmu@1c40000) is passed (default off).
- * Verified offsets from msm8937-lenovo-karatep.dtb, Linux gcc-msm8917.c,
- * gdsc.c, and drivers/gpu/drm/msm/registers/adreno/a5xx.xml.
- * Zero DMA, zero firmware upload, zero GPU register writes.
+ * P3.2: Adreno 505 (MSM8937) bring-up probe.
+ * Boot-arg a5xx=<mode> (default 0 = off):
+ *   1: enable OXILI/BIMC clocks (incl. gcc_bimc_gfx_clk 0x59034) and read gpu@1c00000
+ *   2: mode 1 + enable smmu_cfg and read smmu@1c40000 (after GPU reads)
+ *   3: mode 1 + write RBBM_SECVID_TRUST_CNTL=0 and read back (skips SMMU)
+ *   4: both smmu@1c40000 read and RBBM_SECVID_TRUST_CNTL=0 write
+ * Verified offsets from msm8937.dtsi, gcc-msm8917.c, a5xx_gpu.c, and a5xx.xml.
+ * Zero DMA, zero firmware upload.
  */
 #define A5XX_GPU_BASE                   0x01c00000ULL
 #define A5XX_GPU_SIZE                   0x00040000ULL
@@ -1493,6 +1495,7 @@ hakios_karatep_sdhci_init(void)
 #define GCC_OXILI_GFX3D_CBCR            0x59020u
 #define GCC_OXILI_AHB_CBCR              0x59028u
 #define GCC_BIMC_GPU_CBCR               0x59030u
+#define GCC_BIMC_GFX_CBCR               0x59034u
 #define GCC_OXILI_TIMER_CBCR            0x59040u
 #define GCC_OXILI_CX_GDSCR              0x59044u
 #define GCC_OXILI_AON_CBCR              0x5904cu
@@ -1595,10 +1598,11 @@ hakios_karatep_a5xx_init(void)
 	if (!PE_parse_boot_argn("a5xx", &mode, sizeof(mode)) || mode == 0) {
 		return;
 	}
-	bool probe_smmu = (mode >= 2);
+	bool probe_smmu = (mode == 2 || mode == 4);
+	bool test_untrust = (mode == 3 || mode == 4);
 	snprintf(line, sizeof(line),
-	    "a5xx: P3.1b read-only Adreno 505 probe (a5xx=%u smmu=%d, zero DMA/fw/GPU writes)\n",
-	    mode, probe_smmu ? 1 : 0);
+	    "a5xx: P3.2 Adreno 505 probe (a5xx=%u smmu=%d untrust=%d, zero DMA/fw)\n",
+	    mode, probe_smmu ? 1 : 0, test_untrust ? 1 : 0);
 	klog_msg(line);
 	__asm__ volatile ("dsb sy" ::: "memory");
 
@@ -1613,13 +1617,14 @@ hakios_karatep_a5xx_init(void)
 	}
 
 	snprintf(line, sizeof(line),
-	    "a5xx: pre cx_gdsc=0x%08x gx_gdsc=0x%08x rcg=0x%08x gfx3d=0x%08x ahb=0x%08x bimc=0x%08x tmr=0x%08x aon=0x%08x smmu_h=0x%08x\n",
+	    "a5xx: pre cx=0x%08x gx=0x%08x rcg=0x%08x gfx3d=0x%08x ahb=0x%08x bgpu=0x%08x bgfx=0x%08x tmr=0x%08x aon=0x%08x smmu_h=0x%08x\n",
 	    mmio_r32(gcc_va, GCC_OXILI_CX_GDSCR),
 	    mmio_r32(gcc_va, GCC_OXILI_GX_GDSCR),
 	    mmio_r32(gcc_va, GCC_GFX3D_CMD_RCGR),
 	    mmio_r32(gcc_va, GCC_OXILI_GFX3D_CBCR),
 	    mmio_r32(gcc_va, GCC_OXILI_AHB_CBCR),
 	    mmio_r32(gcc_va, GCC_BIMC_GPU_CBCR),
+	    mmio_r32(gcc_va, GCC_BIMC_GFX_CBCR),
 	    mmio_r32(gcc_va, GCC_OXILI_TIMER_CBCR),
 	    mmio_r32(gcc_va, GCC_OXILI_AON_CBCR),
 	    mmio_r32(gcc_va, GCC_SMMU_CFG_HALT_REG));
@@ -1631,6 +1636,8 @@ hakios_karatep_a5xx_init(void)
 		klog_msg("a5xx: oxili_cx_gdsc stayed OFF; stopping safely before MMIO reads\n");
 		return;
 	}
+	bool bimc_gfx_clk = a5xx_cbcr_on(gcc_va, GCC_BIMC_GFX_CBCR, GCC_CBCR_ENABLE,
+	    GCC_BIMC_GFX_CBCR, "bimc_gfx");
 	bool bimc_clk = a5xx_cbcr_on(gcc_va, GCC_BIMC_GPU_CBCR, GCC_CBCR_ENABLE,
 	    GCC_BIMC_GPU_CBCR, "bimc_gpu");
 	bool ahb_clk = a5xx_cbcr_on(gcc_va, GCC_OXILI_AHB_CBCR, GCC_CBCR_ENABLE,
@@ -1639,21 +1646,6 @@ hakios_karatep_a5xx_init(void)
 	    GCC_OXILI_TIMER_CBCR, "oxili_timer");
 	(void)a5xx_cbcr_on(gcc_va, GCC_OXILI_AON_CBCR, GCC_CBCR_ENABLE,
 	    GCC_OXILI_AON_CBCR, "oxili_aon");
-
-	if (probe_smmu) {
-		bool smmu_clk = a5xx_cbcr_on(gcc_va, GCC_SMMU_CFG_EN_REG, GCC_SMMU_CFG_EN_BIT,
-		    GCC_SMMU_CFG_HALT_REG, "smmu_cfg");
-		if (smmu_clk) {
-			(void)a5xx_log_r32(smmu_va, SMMU_SCR0, "smmu.sCR0");
-			(void)a5xx_log_r32(smmu_va, SMMU_IDR0, "smmu.IDR0");
-			(void)a5xx_log_r32(smmu_va, SMMU_IDR1, "smmu.IDR1");
-			(void)a5xx_log_r32(smmu_va, SMMU_IDR7, "smmu.IDR7");
-		} else {
-			klog_msg("a5xx: smmu_cfg clk OFF; skipping SMMU reads\n");
-		}
-	} else {
-		klog_msg("a5xx: skipping smmu@1c40000 (use a5xx=2 to probe SMMU)\n");
-	}
 
 	bool gx_on = a5xx_gdsc_on(gcc_va, GCC_OXILI_GX_GDSCR, "oxili_gx");
 	bool gfx3d_clk = a5xx_cbcr_on(gcc_va, GCC_OXILI_GFX3D_CBCR, GCC_CBCR_ENABLE,
@@ -1684,5 +1676,33 @@ hakios_karatep_a5xx_init(void)
 	/* Read SECVID trust registers last so all prior status survives in ramoops if TZ faults. */
 	(void)a5xx_log_r32(gpu_va, A5XX_RBBM_SECVID_TRUST_CONFIG, "gpu.secvid_trust_cfg");
 	(void)a5xx_log_r32(gpu_va, A5XX_RBBM_SECVID_TRUST_CNTL, "gpu.secvid_trust_cntl");
-	klog_msg("a5xx: P3.1b probe complete\n");
+
+	if (test_untrust) {
+		klog_msg("a5xx: writing gpu.secvid_trust_cntl (0x3d000) = 0x00000000\n");
+		__asm__ volatile ("dsb sy" ::: "memory");
+		mmio_w32(gpu_va, A5XX_RBBM_SECVID_TRUST_CNTL, 0x0u);
+		__asm__ volatile ("dsb sy" ::: "memory");
+		(void)a5xx_log_r32(gpu_va, A5XX_RBBM_SECVID_TRUST_CNTL, "gpu.secvid_trust_cntl_after");
+	}
+
+	if (probe_smmu) {
+		if (!bimc_gfx_clk) {
+			klog_msg("a5xx: bimc_gfx clk OFF; skipping smmu@1c40000 reads safely\n");
+		} else {
+			bool smmu_clk = a5xx_cbcr_on(gcc_va, GCC_SMMU_CFG_EN_REG, GCC_SMMU_CFG_EN_BIT,
+			    GCC_SMMU_CFG_HALT_REG, "smmu_cfg");
+			if (smmu_clk) {
+				(void)a5xx_log_r32(smmu_va, SMMU_SCR0, "smmu.sCR0");
+				(void)a5xx_log_r32(smmu_va, SMMU_IDR0, "smmu.IDR0");
+				(void)a5xx_log_r32(smmu_va, SMMU_IDR1, "smmu.IDR1");
+				(void)a5xx_log_r32(smmu_va, SMMU_IDR7, "smmu.IDR7");
+			} else {
+				klog_msg("a5xx: smmu_cfg clk OFF; skipping SMMU reads\n");
+			}
+		}
+	} else {
+		klog_msg("a5xx: skipping smmu@1c40000 (use a5xx=2 or 4 to probe SMMU)\n");
+	}
+
+	klog_msg("a5xx: P3.2 probe complete\n");
 }
