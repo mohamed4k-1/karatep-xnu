@@ -1,0 +1,163 @@
+name: build-mesa-a505
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ karatep-m1 ]
+    paths:
+      - '.github/workflows/build-mesa-a505.yml'
+      - 'graphics/arcturus/tools/mesa/**'
+
+permissions:
+  contents: read
+
+jobs:
+  build-osmesa-a505:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          path: hakios
+
+      - name: Install Mesa cross-build dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q \
+            git curl xz-utils patch python3 python3-venv python3-mako python3-yaml python3-packaging \
+            meson ninja-build bison flex m4 gperf \
+            clang-20 lld-20 llvm-20
+
+      - name: Cache iPhoneOS16.5.sdk
+        uses: actions/cache@v4
+        with:
+          path: |
+            sdks/iPhoneOS16.5.sdk
+          key: hakios-sdk-16.5-v1
+
+      - name: Fetch iPhoneOS16.5.sdk (sparse)
+        run: |
+          if [ ! -d sdks/iPhoneOS16.5.sdk/usr/include ]; then
+            rm -rf sdks
+            git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks sdks
+            git -C sdks sparse-checkout set iPhoneOS16.5.sdk
+          fi
+
+      - name: Cache Mesa 25.0.7 tarball
+        uses: actions/cache@v4
+        with:
+          path: mesa-cache/mesa-25.0.7.tar.xz
+          key: mesa-25.0.7-tarball-v1
+
+      - name: Fetch, patch, and cross-compile Mesa 25.0.7 libOSMesa (freedreno A5xx, plain arm64 iOS 13.0)
+        run: |
+          set -euo pipefail
+          VERSION=25.0.7
+          SHA256=592272df3cf01e85e7db300c449df5061092574d099da275d19e97ef0510f8a6
+          L=/usr/lib/llvm-20/bin
+          SDK="$PWD/sdks/iPhoneOS16.5.sdk"
+          PATCHDIR="$PWD/hakios/graphics/arcturus/tools/mesa"
+
+          mkdir -p mesa-cache mesa-work
+          TAR="$PWD/mesa-cache/mesa-$VERSION.tar.xz"
+          [ -f "$TAR" ] || curl -sSL --fail -o "$TAR" "https://archive.mesa3d.org/mesa-$VERSION.tar.xz"
+          echo "$SHA256  $TAR" | sha256sum -c -
+
+          cd mesa-work
+          rm -rf "mesa-$VERSION" build-arm64 wrappers
+          tar xJf "$TAR"
+          patch -s --no-backup-if-mismatch -d "mesa-$VERSION" -p1 < "$PATCHDIR/freedreno-darwin.patch"
+          patch -s --no-backup-if-mismatch -d "mesa-$VERSION" -p1 < "$PATCHDIR/darwin-sdk.patch"
+          cp -r "$PATCHDIR/hakios-drm" "mesa-$VERSION/src/hakios-drm"
+
+          # Plain arm64 iOS 13.0 wrappers using LLVM 20 + ld64.lld (no fixup chains, no arm64e/PAC).
+          mkdir -p wrappers
+          cat > wrappers/ios-cc <<WRAP
+          #!/bin/bash
+          linking=1
+          for a in "\$@"; do
+            case "\$a" in -c|-E|-S|-M|-MM|-fsyntax-only) linking=0 ;; esac
+          done
+          if [ "\$linking" = 1 ]; then
+            exec "$L/clang" -target arm64-apple-ios13.0 -isysroot "$SDK" -D_DARWIN_C_SOURCE \
+              -fuse-ld="$L/ld64.lld" -Wl,-no_fixup_chains -Wl,-no_adhoc_codesign "\$@"
+          else
+            exec "$L/clang" -target arm64-apple-ios13.0 -isysroot "$SDK" -D_DARWIN_C_SOURCE "\$@"
+          fi
+          WRAP
+          cat > wrappers/ios-cxx <<WRAP
+          #!/bin/bash
+          linking=1
+          for a in "\$@"; do
+            case "\$a" in -c|-E|-S|-M|-MM|-fsyntax-only) linking=0 ;; esac
+          done
+          if [ "\$linking" = 1 ]; then
+            exec "$L/clang++" -target arm64-apple-ios13.0 -isysroot "$SDK" -D_DARWIN_C_SOURCE \
+              -fuse-cxa-atexit -fuse-ld="$L/ld64.lld" -Wl,-no_fixup_chains -Wl,-no_adhoc_codesign "\$@"
+          else
+            exec "$L/clang++" -target arm64-apple-ios13.0 -isysroot "$SDK" -D_DARWIN_C_SOURCE \
+              -fuse-cxa-atexit "\$@"
+          fi
+          WRAP
+          chmod +x wrappers/ios-cc wrappers/ios-cxx
+
+          cat > cross-arm64.ini <<INI
+          [binaries]
+          c = ['$PWD/wrappers/ios-cc']
+          cpp = ['$PWD/wrappers/ios-cxx']
+          objc = ['$PWD/wrappers/ios-cc']
+          ar = '$L/llvm-ar'
+          ranlib = '$L/llvm-ranlib'
+          strip = '$L/llvm-strip'
+          pkg-config = 'false'
+
+          [host_machine]
+          system = 'darwin'
+          subsystem = 'ios'
+          cpu_family = 'aarch64'
+          cpu = 'arm64'
+          endian = 'little'
+
+          [properties]
+          needs_exe_wrapper = true
+          INI
+
+          # Work around Ubuntu meson check if needed; also capture full setup/build logs.
+          meson setup build-arm64 "mesa-$VERSION" --cross-file cross-arm64.ini --wrap-mode=nofallback \
+            --prefix=/hakios --libdir=lib --buildtype=release -Db_ndebug=true \
+            -Dplatforms= -Dgallium-drivers=softpipe,freedreno -Dfreedreno-kmds=msm -Dvulkan-drivers= \
+            -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dosmesa=true -Dllvm=disabled \
+            -Dshared-glapi=enabled -Dgles1=disabled -Dgles2=enabled -Dopengl=true \
+            -Dzstd=disabled -Dxmlconfig=disabled -Dexpat=disabled -Dshader-cache=disabled \
+            -Dvalgrind=disabled -Dlibunwind=disabled -Dglvnd=disabled -Dvideo-codecs= \
+            -Dtools= -Dgallium-vdpau=disabled -Dgallium-va=disabled -Dgallium-xa=disabled \
+            -Dlmsensors=disabled -Dbuild-tests=false 2>&1 | tee "$RUNNER_TEMP/meson-setup.log"
+
+          ninja -C build-arm64 -j"$(nproc)" src/gallium/targets/osmesa/libOSMesa.8.dylib 2>&1 | tee "$RUNNER_TEMP/ninja-osmesa.log"
+
+          OUT="$RUNNER_TEMP/mesa-a505-out"
+          mkdir -p "$OUT"
+          find build-arm64/src -name '*.dylib' -type f | while read -r f; do
+            echo "Found dylib: $f ($(wc -c < "$f") bytes)"
+            base=$(basename "$f")
+            "$L/llvm-strip" -x -o "$OUT/$base" "$f"
+            if command -v "$L/llvm-install-name-tool" >/dev/null 2>&1; then
+              "$L/llvm-install-name-tool" -id "/hakios/lib/$base" "$OUT/$base" || true
+            fi
+            "$L/llvm-objdump" --macho --private-headers "$OUT/$base" | grep -E "LC_ID_DYLIB|LC_LOAD_DYLIB|name " || true
+          done
+          ls -lh "$OUT"
+          echo "=== Verify FD505/A5xx symbols present ==="
+          "$L/llvm-nm" "$OUT/libOSMesa.8.dylib" | grep -E "fd5_screen_init|OSMesaCreateContext|OSMesaMakeCurrent" | head -n 15 || true
+
+      - name: Upload Mesa A505 artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mesa-a505-ios13-arm64
+          path: |
+            ${{ runner.temp }}/mesa-a505-out/*.dylib
+            ${{ runner.temp }}/meson-setup.log
+            ${{ runner.temp }}/ninja-osmesa.log
+          if-no-files-found: ignore
