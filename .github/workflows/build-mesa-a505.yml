@@ -73,6 +73,18 @@ jobs:
 
           # Plain arm64 iOS 13.0 wrappers using LLVM 20 + ld64.lld (no fixup chains, no arm64e/PAC).
           mkdir -p wrappers
+          cat > wrappers/ios-ld <<WRAP
+          #!/bin/bash
+          has_arch=0; has_plat=0; has_sys=0
+          for a in "\$@"; do
+            case "\$a" in -arch) has_arch=1 ;; -platform_version) has_plat=1 ;; -syslibroot) has_sys=1 ;; esac
+          done
+          extra=(-no_fixup_chains -no_adhoc_codesign)
+          [ "\$has_sys" = 0 ] && extra+=(-syslibroot "$SDK")
+          [ "\$has_arch" = 0 ] && extra+=(-arch arm64)
+          [ "\$has_plat" = 0 ] && extra+=(-platform_version 2 13.0 16.5)
+          exec "$L/ld64.lld" "\${extra[@]}" "\$@"
+          WRAP
           cat > wrappers/ios-cc <<WRAP
           #!/bin/bash
           linking=1
@@ -81,7 +93,7 @@ jobs:
           done
           if [ "\$linking" = 1 ]; then
             exec "$L/clang" -target arm64-apple-ios13.0 -isysroot "$SDK" -D_DARWIN_C_SOURCE \
-              --ld-path="$L/ld64.lld" -Wl,-no_fixup_chains -Wl,-no_adhoc_codesign "\$@"
+              --ld-path="$PWD/wrappers/ios-ld" "\$@"
           else
             exec "$L/clang" -target arm64-apple-ios13.0 -isysroot "$SDK" -D_DARWIN_C_SOURCE "\$@"
           fi
@@ -94,17 +106,18 @@ jobs:
           done
           if [ "\$linking" = 1 ]; then
             exec "$L/clang++" -target arm64-apple-ios13.0 -isysroot "$SDK" -D_DARWIN_C_SOURCE \
-              -fuse-cxa-atexit --ld-path="$L/ld64.lld" -Wl,-no_fixup_chains -Wl,-no_adhoc_codesign "\$@"
+              -fuse-cxa-atexit --ld-path="$PWD/wrappers/ios-ld" "\$@"
           else
             exec "$L/clang++" -target arm64-apple-ios13.0 -isysroot "$SDK" -D_DARWIN_C_SOURCE \
               -fuse-cxa-atexit "\$@"
           fi
           WRAP
-          chmod +x wrappers/ios-cc wrappers/ios-cxx
+          chmod +x wrappers/ios-ld wrappers/ios-cc wrappers/ios-cxx
 
-          # Sanity-check cross link before running meson.
+          # Sanity-check executable and dylib cross links before running meson.
           echo 'int main(void){return 0;}' | ./wrappers/ios-cc -x c - -o /tmp/ios-link-test
-          rm -f /tmp/ios-link-test
+          echo 'int foo(void){return 42;}' | ./wrappers/ios-cc -dynamiclib -x c - -o /tmp/ios-dylib-test.dylib
+          rm -f /tmp/ios-link-test /tmp/ios-dylib-test.dylib
 
           cat > cross-arm64.ini <<INI
           [binaries]
