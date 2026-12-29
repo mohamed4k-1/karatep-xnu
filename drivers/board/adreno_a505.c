@@ -806,6 +806,16 @@ hakios_a505_init(void)
 	a505_space_commit(&a505_space);
 
 	uint64_t l1_pa = a505_space.tables[0].phys;
+	uint64_t rb_pa = kvtophys(a505_rb_va);
+	uint64_t pm4_pa = kvtophys(a505_pm4_va);
+	uint64_t pfp_pa = kvtophys(a505_pfp_va);
+	uint64_t scratch_pa = kvtophys(a505_scratch_va);
+	snprintf(line, sizeof(line),
+	    "a505: pt l1=%#llx rb=%#llx pm4=%#llx pfp=%#llx scratch=%#llx\n",
+	    (unsigned long long)l1_pa, (unsigned long long)rb_pa,
+	    (unsigned long long)pm4_pa, (unsigned long long)pfp_pa,
+	    (unsigned long long)scratch_pa);
+	klog_msg(line);
 	mmio_w32(a505_smmu_va, a505_cb0_off + SMMU_CB_SCTLR, 0u);
 	mmio_w32(a505_smmu_va, a505_gr1_off + SMMU_CBA2R(0), SMMU_CBA2R_64_BIT);
 	mmio_w32(a505_smmu_va, a505_gr1_off + SMMU_CBAR(0), SMMU_CBAR_STAGE_1);
@@ -836,16 +846,6 @@ hakios_a505_init(void)
 	hakios_barrier();
 
 	a5xx_hw_init_regs(a505_gpu_va, A505_VA_RB, A505_VA_PM4, A505_VA_PFP);
-	/* A505 catalog quirks (a5xx_gpu.c:813,853-856,934-936) */
-	mmio_w32(a505_gpu_va, A5XX_PC_DBG_ECO_CNTL,
-	    mmio_r32(a505_gpu_va, A5XX_PC_DBG_ECO_CNTL) | (1u << 8));
-	mmio_w32(a505_gpu_va, A5XX_VPC_DBG_ECO_CNTL,
-	    mmio_r32(a505_gpu_va, A5XX_VPC_DBG_ECO_CNTL) | (1u << 23));
-	mmio_w32(a505_gpu_va, A505_HLSQ_DBG_ECO_CNTL,
-	    mmio_r32(a505_gpu_va, A505_HLSQ_DBG_ECO_CNTL) & ~(1u << 18));
-	mmio_w32(a505_gpu_va, A5XX_REG_TPL1_MODE_CNTL * 4u, (A505_HIGHEST_BANK_BIT - 13u) << 7);
-	mmio_w32(a505_gpu_va, A5XX_REG_RB_MODE_CNTL * 4u, (A505_HIGHEST_BANK_BIT - 13u) << 1);
-	hakios_barrier();
 
 	a505_ring_at = 0;
 	a505_ring_put(a5xx_pkt7(A5XX_CP_ME_INIT, 8));
@@ -867,35 +867,55 @@ hakios_a505_init(void)
 		goto fail_restore;
 	}
 
-	/* Drop secure mode and verify CP_MEM_WRITE self-test, then zero fence word. */
+	/* Drop secure mode and verify CP_MEM_WRITE self-test matching a5xx=8. */
 	mmio_w32(a505_gpu_va, A5XX_RBBM_SECVID_TRUST_CNTL, 0u);
 	hakios_barrier();
+	uint32_t trust_after = mmio_r32(a505_gpu_va, A5XX_RBBM_SECVID_TRUST_CNTL);
 	uint32_t st_start = a505_ring_at;
+	a505_ring_put(a5xx_pkt7(A5XX_CP_NOP, 1));
+	a505_ring_put(0x00000000u);
 	a505_ring_put(a5xx_pkt7(A5XX_CP_MEM_WRITE, 3));
 	a505_ring_put((uint32_t)(A505_VA_SCRATCH & 0xffffffffu));
 	a505_ring_put((uint32_t)(A505_VA_SCRATCH >> 32));
 	a505_ring_put(A5XX_FENCE_MAGIC);
 	a505_ring_put(a5xx_pkt7(A5XX_CP_WAIT_FOR_IDLE, 0));
+	hakios_cache_flush(a505_scratch_va, a505_scratch_va + 64u);
 	a505_ring_flush(st_start);
 
 	bool ok_fence = false;
+	uint32_t fval = A5XX_FENCE_INIT;
 	uint64_t until = cntvct_deadline_ms(50u);
 	while (__builtin_arm_rsr64("CNTVCT_EL0") < until) {
 		hakios_cache_invalidate(a505_scratch_va, a505_scratch_va + 64u);
-		if (*(volatile uint32_t *)a505_scratch_va == A5XX_FENCE_MAGIC) {
+		fval = *(volatile uint32_t *)a505_scratch_va;
+		if (fval == A5XX_FENCE_MAGIC) {
 			ok_fence = true;
 			break;
 		}
 		__asm__ volatile ("yield");
 	}
+	bool idle_ok = a5xx_wait_cp_idle(a505_gpu_va, a505_ring_at, 20u);
 	uint32_t cbfsr = mmio_r32(a505_smmu_va, a505_cb0_off + SMMU_CB_FSR);
-	if (!ok_fence || !a5xx_wait_cp_idle(a505_gpu_va, a505_ring_at, 20u) ||
-	    (cbfsr & SMMU_FSR_ALL) != 0u) {
-		klog_msg("a505: self-test failed\n");
+	if (!ok_fence || !idle_ok || (cbfsr & SMMU_FSR_ALL) != 0u) {
+		snprintf(line, sizeof(line),
+		    "a505: self-test failed ok=%d fval=0x%08x idle=%d trust=0x%08x cbfsr=0x%08x\n",
+		    ok_fence ? 1 : 0, fval, idle_ok ? 1 : 0, trust_after, cbfsr);
+		klog_msg(line);
 		a5xx_dump_cp_state(a505_gpu_va, "a505-selftest-fail");
 		a5xx_dump_smmu_faults(a505_smmu_va, a505_cb0_off, "a505-selftest-smmu");
 		goto fail_restore;
 	}
+
+	/* Apply A505 3D catalog quirks (a5xx_gpu.c:813,853-856,934-936) after CP self-test. */
+	mmio_w32(a505_gpu_va, A5XX_PC_DBG_ECO_CNTL,
+	    mmio_r32(a505_gpu_va, A5XX_PC_DBG_ECO_CNTL) | (1u << 8));
+	mmio_w32(a505_gpu_va, A5XX_VPC_DBG_ECO_CNTL,
+	    mmio_r32(a505_gpu_va, A5XX_VPC_DBG_ECO_CNTL) | (1u << 23));
+	mmio_w32(a505_gpu_va, A505_HLSQ_DBG_ECO_CNTL,
+	    mmio_r32(a505_gpu_va, A505_HLSQ_DBG_ECO_CNTL) & ~(1u << 18));
+	mmio_w32(a505_gpu_va, A5XX_REG_TPL1_MODE_CNTL * 4u, (A505_HIGHEST_BANK_BIT - 13u) << 7);
+	mmio_w32(a505_gpu_va, A5XX_REG_RB_MODE_CNTL * 4u, (A505_HIGHEST_BANK_BIT - 13u) << 1);
+	hakios_barrier();
 
 	*(volatile uint32_t *)a505_scratch_va = 0u;
 	hakios_cache_flush(a505_scratch_va, a505_scratch_va + 64u);
