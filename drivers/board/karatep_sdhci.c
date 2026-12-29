@@ -1481,7 +1481,7 @@ hakios_karatep_sdhci_init(void)
 }
 
 /*
- * P3.3: Adreno 505 (MSM8937) bring-up probe & first CP_MEM_WRITE fence.
+ * P3.4: Adreno 505 (MSM8937) bring-up probe, CP_MEM_WRITE fence & CP_BLIT copy.
  * Boot-arg a5xx=<mode> (default 0 = off):
  *   1: enable OXILI/BIMC clocks (incl. gcc_bimc_gfx_clk 0x59034) and read gpu@1c00000
  *   2: mode 1 + enable smmu_cfg and read smmu@1c40000 (after GPU reads)
@@ -1489,8 +1489,10 @@ hakios_karatep_sdhci_init(void)
  *   4: both smmu@1c40000 read and RBBM_SECVID_TRUST_CNTL=0 write
  *   5: load a530_{pm4,pfp}.fw, minimal a5xx_hw_init (SMMU bypass PA), submit
  *      CP_ME_INIT + CP_NOP + CP_MEM_WRITE(0xCAFE5050) and poll fence + RPTR
+ *   6: mode 5 + 64x64 RB5_R8G8B8A8_UNORM CP_BLIT (BLIT_OP_COPY) + CACHE_FLUSH_TS
+ *      and CPU pixel verification (RB/CCU/UCHE/VBIF end-to-end)
  * Verified offsets from msm8937.dtsi, gcc-msm8917.c, a5xx_gpu.c,
- * torvalds/linux a5xx.xml, and adreno_pm4.xml.
+ * torvalds/linux a5xx.xml, adreno_pm4.xml, and mesa-22.3.0 fd5_blitter.c.
  */
 #define A5XX_GPU_BASE                   0x01c00000ULL
 #define A5XX_GPU_SIZE                   0x00040000ULL
@@ -1587,24 +1589,61 @@ hakios_karatep_sdhci_init(void)
 #define A5XX_RBBM_SECVID_TSB_CNTL            (0xf803u * 4u)
 #define A5XX_RBBM_SECVID_TSB_ADDR_MODE_CNTL  (0xf810u * 4u)
 
+/* 2D blit registers (torvalds/linux a5xx.xml word offsets, mesa-22.3.0 fd5_blitter.c) */
+#define A5XX_REG_RB_MODE_CNTL           0x0cc6u
+#define A5XX_REG_HLSQ_MODE_CNTL         0x0e06u
+#define A5XX_REG_SP_MODE_CNTL           0x0ec2u
+#define A5XX_REG_TPL1_MODE_CNTL         0x0f02u
+#define A5XX_REG_RB_2D_BLIT_CNTL        0x2100u
+#define A5XX_REG_RB_2D_SRC_INFO         0x2107u
+#define A5XX_REG_RB_2D_DST_INFO         0x2110u
+#define A5XX_REG_GRAS_2D_BLIT_CNTL      0x2180u
+#define A5XX_REG_GRAS_2D_SRC_INFO       0x2181u
+#define A5XX_REG_GRAS_2D_DST_INFO       0x2182u
+#define A5XX_REG_UNKNOWN_2184           0x2184u
+#define A5XX_REG_GRAS_CL_CNTL           0xe000u
+#define A5XX_REG_RB_CNTL                0xe140u
+#define A5XX_REG_RB_RENDER_CNTL         0xe141u
+
 #define A5XX_PROTECT_RW_L2(_reg, _log2) \
 	((1u << 30) | (1u << 29) | (((uint32_t)(_log2) & 0x1fu) << 24) | (((uint32_t)(_reg) << 2) & 0xfffffu))
 
-/* PM4 Type-7 packets (torvalds/linux adreno_pm4.xml & adreno_gpu.h) */
+/* PM4 Type-4 / Type-7 packets (torvalds/linux adreno_pm4.xml & adreno_gpu.h) */
+#define A5XX_CP_TYPE4_PKT               0x40000000u
 #define A5XX_CP_TYPE7_PKT               0x70000000u
 #define A5XX_CP_NOP                     0x10u
 #define A5XX_CP_WAIT_FOR_IDLE           0x26u
+#define A5XX_CP_BLIT                    0x2cu
 #define A5XX_CP_MEM_WRITE               0x3du
+#define A5XX_CP_EVENT_WRITE             0x46u
 #define A5XX_CP_ME_INIT                 0x48u
+#define A5XX_CP_SET_RENDER_MODE         0x6cu
+#define A5XX_EVENT_CACHE_FLUSH_TS       0x04u
+#define A5XX_BLIT_OP_COPY               0x01u
+#define A5XX_RENDER_MODE_BLIT2D         0x05u
+#define A5XX_RENDER_MODE_END2D          0x08u
+#define A5XX_RB5_R8G8B8A8_UNORM         0x30u
 #define A5XX_CP_RB_CNTL_32K_NO_UPDATE   (12u | (2u << 8) | (1u << 27))
 #define A5XX_FENCE_INIT                 0xDEADBEEFu
 #define A5XX_FENCE_MAGIC                0xCAFE5050u
+#define A5XX_BLIT_FENCE_MAGIC           0xBEEF5050u
+#define A5XX_BLIT_W                     64u
+#define A5XX_BLIT_H                     64u
+#define A5XX_BLIT_PITCH                 (A5XX_BLIT_W * 4u)
+#define A5XX_BLIT_BYTES                 (A5XX_BLIT_PITCH * A5XX_BLIT_H)
 
 static inline uint32_t
 a5xx_pm4_parity(uint32_t val)
 {
 	return (0x9669u >> (0xfu & (val ^ (val >> 4) ^ (val >> 8) ^ (val >> 12) ^
 	    (val >> 16) ^ (val >> 20) ^ (val >> 24) ^ (val >> 28)))) & 1u;
+}
+
+static inline uint32_t
+a5xx_pkt4(uint32_t reg_word, uint32_t cnt)
+{
+	return A5XX_CP_TYPE4_PKT | (cnt & 0x7fu) | (a5xx_pm4_parity(cnt) << 7) |
+	    ((reg_word & 0x3ffffu) << 8) | (a5xx_pm4_parity(reg_word) << 27);
 }
 
 static inline uint32_t
@@ -1725,9 +1764,9 @@ a5xx_wait_cp_idle(vm_offset_t gpu_va, uint32_t wptr, uint32_t timeout_ms)
 }
 
 static void
-a5xx_p33_fence_test(vm_offset_t gpu_va)
+a5xx_p33_fence_test(vm_offset_t gpu_va, bool run_blit)
 {
-	const vm_size_t dma_bytes = 0x28000u; /* 160 KB: guarantees 32 KB-aligned 32 KB RB + fw + fence */
+	const vm_size_t dma_bytes = 0x38000u; /* 224 KB: 32 KB-aligned RB + fw + fence + src + dst */
 	vm_offset_t dma_va = 0;
 	char line[200];
 
@@ -1763,11 +1802,22 @@ a5xx_p33_fence_test(vm_offset_t gpu_va)
 	uint64_t pfp_pa = rb_pa + 0x10000u;
 	volatile uint32_t *fence = (volatile uint32_t *)(rb_va + 0x18000u);
 	uint64_t fence_pa = rb_pa + 0x18000u;
+	uint32_t *src_px = (uint32_t *)(rb_va + 0x19000u);
+	uint64_t src_pa = rb_pa + 0x19000u;
+	uint32_t *dst_px = (uint32_t *)(rb_va + 0x1d000u);
+	uint64_t dst_pa = rb_pa + 0x1d000u;
 	uint32_t *rb = (uint32_t *)rb_va;
 
 	memcpy((void *)pm4_va, a530_pm4_fw, sizeof(a530_pm4_fw));
 	memcpy((void *)pfp_va, a530_pfp_fw, sizeof(a530_pfp_fw));
 	*fence = A5XX_FENCE_INIT;
+	for (uint32_t y = 0; y < A5XX_BLIT_H; y++) {
+		for (uint32_t x = 0; x < A5XX_BLIT_W; x++) {
+			uint32_t idx = y * A5XX_BLIT_W + x;
+			src_px[idx] = 0xa5000000u ^ (y << 16) ^ (x << 8) ^ (x + y);
+			dst_px[idx] = 0x55aa55aau;
+		}
+	}
 	hakios_cache_flush(dma_va, dma_va + dma_bytes);
 
 	snprintf(line, sizeof(line),
@@ -1931,6 +1981,119 @@ a5xx_p33_fence_test(vm_offset_t gpu_va)
 	    mmio_r32(gpu_va, A5XX_CP_RB_RPTR), wptr);
 	klog_msg(line);
 	__asm__ volatile ("dsb sy" ::: "memory");
+
+	if (!run_blit || !fence_ok || !idle_ok) {
+		return;
+	}
+
+	/* Stage C: 64x64 linear RB5_R8G8B8A8_UNORM CP_BLIT copy (mesa-22.3.0 fd5_blitter.c) */
+	const uint32_t surf_info = A5XX_RB5_R8G8B8A8_UNORM; /* TILE5_LINEAR=0, WZYX=0 */
+	const uint32_t surf_size = (A5XX_BLIT_PITCH >> 6) | ((A5XX_BLIT_BYTES >> 6) << 16);
+	const uint32_t xy2 = (A5XX_BLIT_W - 1u) | ((A5XX_BLIT_H - 1u) << 16);
+
+	snprintf(line, sizeof(line),
+	    "a5xx: P3.4 CP_BLIT 64x64 src=%#llx dst=%#llx size=0x%08x\n",
+	    (unsigned long long)src_pa, (unsigned long long)dst_pa, surf_size);
+	klog_msg(line);
+	__asm__ volatile ("dsb sy" ::: "memory");
+
+	w_start = wptr;
+	/* emit_setup() from mesa-22.3.0/src/gallium/drivers/freedreno/a5xx/fd5_blitter.c */
+	rb[wptr++] = a5xx_pkt4(A5XX_REG_RB_RENDER_CNTL, 1);    rb[wptr++] = 0x00000008u;
+	rb[wptr++] = a5xx_pkt4(A5XX_REG_RB_2D_BLIT_CNTL, 1);   rb[wptr++] = 0x86000000u;
+	rb[wptr++] = a5xx_pkt4(A5XX_REG_GRAS_2D_BLIT_CNTL, 1); rb[wptr++] = 0x86000000u;
+	rb[wptr++] = a5xx_pkt4(A5XX_REG_UNKNOWN_2184, 1);      rb[wptr++] = 0x00000009u;
+	rb[wptr++] = a5xx_pkt4(A5XX_REG_RB_CNTL, 1);           rb[wptr++] = (1u << 17);
+	rb[wptr++] = a5xx_pkt4(A5XX_REG_RB_MODE_CNTL, 1);      rb[wptr++] = 0x00000004u;
+	rb[wptr++] = a5xx_pkt4(A5XX_REG_SP_MODE_CNTL, 1);      rb[wptr++] = 0x0000000cu;
+	rb[wptr++] = a5xx_pkt4(A5XX_REG_TPL1_MODE_CNTL, 1);    rb[wptr++] = 0x00000344u;
+	rb[wptr++] = a5xx_pkt4(A5XX_REG_HLSQ_MODE_CNTL, 1);    rb[wptr++] = 0x00000002u;
+	rb[wptr++] = a5xx_pkt4(A5XX_REG_GRAS_CL_CNTL, 1);      rb[wptr++] = 0x00000181u;
+
+	/* emit_blit() from fd5_blitter.c */
+	rb[wptr++] = a5xx_pkt7(A5XX_CP_SET_RENDER_MODE, 1);    rb[wptr++] = A5XX_RENDER_MODE_BLIT2D;
+	rb[wptr++] = a5xx_pkt4(A5XX_REG_RB_2D_SRC_INFO, 9);
+	rb[wptr++] = surf_info;
+	rb[wptr++] = (uint32_t)(src_pa & 0xffffffffu);
+	rb[wptr++] = (uint32_t)(src_pa >> 32);
+	rb[wptr++] = surf_size;
+	rb[wptr++] = 0u; rb[wptr++] = 0u; rb[wptr++] = 0u; rb[wptr++] = 0u; rb[wptr++] = 0u;
+	rb[wptr++] = a5xx_pkt4(A5XX_REG_GRAS_2D_SRC_INFO, 1);  rb[wptr++] = surf_info;
+
+	rb[wptr++] = a5xx_pkt4(A5XX_REG_RB_2D_DST_INFO, 9);
+	rb[wptr++] = surf_info;
+	rb[wptr++] = (uint32_t)(dst_pa & 0xffffffffu);
+	rb[wptr++] = (uint32_t)(dst_pa >> 32);
+	rb[wptr++] = surf_size;
+	rb[wptr++] = 0u; rb[wptr++] = 0u; rb[wptr++] = 0u; rb[wptr++] = 0u; rb[wptr++] = 0u;
+	rb[wptr++] = a5xx_pkt4(A5XX_REG_GRAS_2D_DST_INFO, 1);  rb[wptr++] = surf_info;
+
+	rb[wptr++] = a5xx_pkt7(A5XX_CP_BLIT, 5);
+	rb[wptr++] = A5XX_BLIT_OP_COPY;
+	rb[wptr++] = 0u;
+	rb[wptr++] = xy2;
+	rb[wptr++] = 0u;
+	rb[wptr++] = xy2;
+	rb[wptr++] = a5xx_pkt7(A5XX_CP_SET_RENDER_MODE, 1);    rb[wptr++] = A5XX_RENDER_MODE_END2D;
+
+	/* Flush CCU/RB caches to DRAM and signal completion via CACHE_FLUSH_TS (no IRQ bit). */
+	rb[wptr++] = a5xx_pkt7(A5XX_CP_EVENT_WRITE, 4);
+	rb[wptr++] = A5XX_EVENT_CACHE_FLUSH_TS;
+	rb[wptr++] = (uint32_t)(fence_pa & 0xffffffffu);
+	rb[wptr++] = (uint32_t)(fence_pa >> 32);
+	rb[wptr++] = A5XX_BLIT_FENCE_MAGIC;
+	rb[wptr++] = a5xx_pkt7(A5XX_CP_WAIT_FOR_IDLE, 0);
+
+	hakios_cache_clean(rb_va + w_start * 4u, rb_va + wptr * 4u + 64u);
+	hakios_cache_flush((uintptr_t)fence, (uintptr_t)fence + 64u);
+	hakios_cache_flush((uintptr_t)dst_px, (uintptr_t)dst_px + A5XX_BLIT_BYTES);
+	hakios_barrier();
+
+	mmio_w32(gpu_va, A5XX_CP_RB_WPTR, wptr);
+	hakios_barrier();
+
+	bool blit_ok = false;
+	uint32_t bfval = 0;
+	until = cntvct_deadline_ms(100u);
+	for (;;) {
+		hakios_cache_invalidate((uintptr_t)fence, (uintptr_t)fence + 64u);
+		bfval = *fence;
+		if (bfval == A5XX_BLIT_FENCE_MAGIC) {
+			blit_ok = true;
+			break;
+		}
+		if (__builtin_arm_rsr64("CNTVCT_EL0") >= until) {
+			break;
+		}
+		__asm__ volatile ("yield");
+	}
+	bool blit_idle = a5xx_wait_cp_idle(gpu_va, wptr, 20u);
+	hakios_cache_invalidate((uintptr_t)dst_px, (uintptr_t)dst_px + A5XX_BLIT_BYTES);
+
+	uint32_t total_px = A5XX_BLIT_W * A5XX_BLIT_H;
+	uint32_t matched = 0;
+	int first_bad = -1;
+	for (uint32_t i = 0; i < total_px; i++) {
+		if (dst_px[i] == src_px[i]) {
+			matched++;
+		} else if (first_bad < 0) {
+			first_bad = (int)i;
+		}
+	}
+	a5xx_dump_cp_state(gpu_va, blit_ok ? "post-blit-ok" : "post-blit-timeout");
+	snprintf(line, sizeof(line),
+	    "a5xx: P3.4 BLIT %s: fence=0x%08x idle=%d match=%u/%u dst0=0x%08x dst1=0x%08x src0=0x%08x src1=0x%08x bad=%d\n",
+	    (blit_ok && matched == total_px) ? "PASS" : "FAIL",
+	    bfval, blit_idle ? 1 : 0, matched, total_px,
+	    dst_px[0], dst_px[1], src_px[0], src_px[1], first_bad);
+	klog_msg(line);
+	if (first_bad >= 0) {
+		snprintf(line, sizeof(line),
+		    "a5xx: P3.4 first mismatch idx=%d got=0x%08x want=0x%08x\n",
+		    first_bad, dst_px[first_bad], src_px[first_bad]);
+		klog_msg(line);
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
 }
 
 void hakios_karatep_a5xx_init(void);
@@ -1946,8 +2109,8 @@ hakios_karatep_a5xx_init(void)
 	bool probe_smmu = (mode == 2 || mode == 4);
 	bool test_untrust = (mode == 3 || mode == 4);
 	snprintf(line, sizeof(line),
-	    "a5xx: P3.3 Adreno 505 probe (a5xx=%u smmu=%d untrust=%d fence=%d)\n",
-	    mode, probe_smmu ? 1 : 0, test_untrust ? 1 : 0, mode == 5 ? 1 : 0);
+	    "a5xx: P3.4 Adreno 505 probe (a5xx=%u smmu=%d untrust=%d fence=%d blit=%d)\n",
+	    mode, probe_smmu ? 1 : 0, test_untrust ? 1 : 0, mode >= 5 ? 1 : 0, mode == 6 ? 1 : 0);
 	klog_msg(line);
 	__asm__ volatile ("dsb sy" ::: "memory");
 
@@ -2000,9 +2163,9 @@ hakios_karatep_a5xx_init(void)
 		return;
 	}
 
-	if (mode == 5) {
-		a5xx_p33_fence_test(gpu_va);
-		klog_msg("a5xx: P3.3 probe complete\n");
+	if (mode == 5 || mode == 6) {
+		a5xx_p33_fence_test(gpu_va, mode == 6);
+		klog_msg(mode == 6 ? "a5xx: P3.4 probe complete\n" : "a5xx: P3.3 probe complete\n");
 		return;
 	}
 

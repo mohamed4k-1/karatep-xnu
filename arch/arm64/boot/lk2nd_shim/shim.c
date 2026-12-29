@@ -200,10 +200,12 @@ psci_smc(uint64_t fn, uint64_t a1, uint64_t a2, uint64_t a3)
 
 /* Parse /memory reg from lk2nd's FDT to find available DRAM size at XNU_PHYS_BASE */
 static uint64_t
-fdt_find_win_size(uint64_t fdt_pa, uint64_t *out_bank_base, uint64_t *out_bank_size)
+fdt_find_win_size(uint64_t fdt_pa, uint64_t *out_bank_base, uint64_t *out_bank_size,
+                  uint64_t *out_bases, uint64_t *out_sizes, uint32_t *out_count)
 {
 	*out_bank_base = 0;
 	*out_bank_size = 0;
+	*out_count = 0;
 	if (fdt_pa == 0) {
 		return XNU_WIN_DEFAULT;
 	}
@@ -259,6 +261,11 @@ fdt_find_win_size(uint64_t fdt_pa, uint64_t *out_bank_base, uint64_t *out_bank_s
 					if (s > *out_bank_size) {
 						*out_bank_base = b;
 						*out_bank_size = s;
+					}
+					if (*out_count < 8u) {
+						out_bases[*out_count] = b;
+						out_sizes[*out_count] = s;
+						(*out_count)++;
 					}
 					if (XNU_PHYS_BASE >= b && XNU_PHYS_BASE < b + s) {
 						uint64_t avail = (b + s) - XNU_PHYS_BASE;
@@ -768,6 +775,31 @@ match_magic8(const uint8_t *p, const char *m)
 	return 1;
 }
 
+static void
+rb_put_str(struct pram_buf *rb, const char *s)
+{
+	while (*s && rb->size < RAMOOPS_CON_SIZE - 64u) {
+		rb->data[rb->size++] = (uint8_t)*s++;
+	}
+}
+
+static void
+rb_put_hex(struct pram_buf *rb, uint64_t v)
+{
+	static const char hex[] = "0123456789abcdef";
+	rb_put_str(rb, "0x");
+	int started = 0;
+	for (int s = 60; s >= 0; s -= 4) {
+		uint8_t d = (uint8_t)((v >> s) & 0xf);
+		if (d || started || s == 0) {
+			started = 1;
+			if (rb->size < RAMOOPS_CON_SIZE - 64u) {
+				rb->data[rb->size++] = (uint8_t)hex[d];
+			}
+		}
+	}
+}
+
 void
 shim_main(uint64_t fdt_pa, uint64_t shim_pa, uint64_t payload_pa)
 {
@@ -787,7 +819,9 @@ shim_main(uint64_t fdt_pa, uint64_t shim_pa, uint64_t payload_pa)
 	fb_puts("\nshim="); fb_put_hex(shim_pa);
 	fb_puts(" payload="); fb_put_hex(payload_pa);
 	uint64_t bank_base = 0, bank_size = 0;
-	uint64_t win_size = fdt_find_win_size(fdt_pa, &bank_base, &bank_size);
+	uint64_t mem_bases[8], mem_sizes[8];
+	uint32_t mem_count = 0;
+	uint64_t win_size = fdt_find_win_size(fdt_pa, &bank_base, &bank_size, mem_bases, mem_sizes, &mem_count);
 	fb_puts(" win="); fb_put_dec(win_size >> 20); fb_puts("MB\n");
 	log_fdt_info(fdt_pa);
 	if (bank_size != 0) {
@@ -940,7 +974,14 @@ shim_main(uint64_t fdt_pa, uint64_t shim_pa, uint64_t payload_pa)
 			n++;
 		}
 		rb->size = n;
-		shim_flush_range(RAMOOPS_CON_BASE, RAMOOPS_CON_BASE + 128ULL);
+		for (uint32_t i = 0; i < mem_count; i++) {
+			rb_put_str(rb, "shim: /memory bank ");
+			rb_put_hex(rb, mem_bases[i]);
+			rb_put_str(rb, " size ");
+			rb_put_hex(rb, mem_sizes[i]);
+			rb_put_str(rb, "\n");
+		}
+		shim_flush_range(RAMOOPS_CON_BASE, RAMOOPS_CON_BASE + sizeof(struct pram_buf) + rb->size + 64ULL);
 	}
 
 	dt_begin(&w, "device-tree");
