@@ -3266,9 +3266,32 @@ gpu_block_stop(void)
  * end of a run, a panic). Only the two writes that keep the GMU out of memory that is no longer
  * its to use.
  */
+extern bool hakios_a505_ready(void);
+extern bool hakios_a505_parameter(uint32_t which, uint64_t *value);
+extern uint64_t hakios_a505_address(uint64_t size);
+extern void hakios_a505_address_free(uint64_t address, uint64_t size);
+extern void hakios_a505_space(uint64_t *used, uint32_t *live, uint64_t *largest, unsigned *holes, unsigned *most,
+    uint64_t *lost, uint32_t *refused);
+extern bool hakios_a505_map(uint64_t address, uint64_t phys, bool read_only);
+extern void hakios_a505_mapped(void);
+extern bool hakios_a505_unmap(uint64_t address, uint64_t size);
+extern void hakios_a505_to_memory(void *start, uint64_t size);
+extern bool hakios_a505_done(uint32_t fence);
+extern uint32_t hakios_a505_last(void);
+extern void hakios_a505_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7]);
+extern uint32_t hakios_a505_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count);
+extern void hakios_a505_ib(uint64_t ib[2]);
+extern void hakios_a505_report(const char *why);
+extern bool hakios_a505_recover(void);
+extern void hakios_a505_stop(void);
+extern void hakios_a505_quiesce(void);
+
 void
 hakios_adreno_quiesce(void)
 {
+	if (hakios_a505_ready()) {
+		hakios_a505_quiesce();
+	}
 	if (cx_off) {
 		return;
 	}
@@ -3458,6 +3481,10 @@ static void gpu_block_stop(void);
 void
 hakios_gpu_stop(void)
 {
+	if (hakios_a505_ready()) {
+		hakios_a505_stop();
+		return;
+	}
 	if (gpu_kept) {
 		uint32_t waited = 0;
 
@@ -3484,7 +3511,7 @@ hakios_adreno_stop(void)
 {
 	uint32_t dirty = 0;
 
-	if (gpu_kept && !(PE_parse_boot_argn("adreno_dirty", &dirty, sizeof(dirty)) && dirty)) {
+	if ((gpu_kept || hakios_a505_ready()) && !(PE_parse_boot_argn("adreno_dirty", &dirty, sizeof(dirty)) && dirty)) {
 		HakiosGPUStop();
 	}
 }
@@ -3492,7 +3519,7 @@ hakios_adreno_stop(void)
 bool
 hakios_gpu_ready(void)
 {
-	return gpu_kept;
+	return gpu_kept || hakios_a505_ready();
 }
 
 /*
@@ -3516,6 +3543,9 @@ hakios_adreno_core_mhz(void)
 bool
 hakios_gpu_parameter(uint32_t which, uint64_t *value)
 {
+	if (hakios_a505_ready()) {
+		return hakios_a505_parameter(which, value);
+	}
 	if (gpu_profile == NULL) { return false; }
 	switch (which) {
 	case 0x01:                              /* GPU_ID: none, the chip ID says it */
@@ -3575,6 +3605,9 @@ hakios_gpu_parameter(uint32_t which, uint64_t *value)
 uint64_t
 hakios_gpu_address(uint64_t size)
 {
+	if (hakios_a505_ready()) {
+		return hakios_a505_address(size);
+	}
 	/*
 	 * (a size of 0, or one within a granule of 2^64, made a span of 0: an address given and not taken from the free
 	 * list, given again to the next buffer, and its free later a hole of nothing that made the real one's look freed twice)
@@ -3607,6 +3640,10 @@ hakios_gpu_address_free(uint64_t address, uint64_t size)
 {
 	unsigned at;
 
+	if (hakios_a505_ready()) {
+		hakios_a505_address_free(address, size);
+		return;
+	}
 	size = gpu_address_span(size);
 	for (at = 0; at < gpu_free_count && gpu_free[at].start < address; at++) {
 	}
@@ -3656,6 +3693,10 @@ void
 hakios_gpu_space(uint64_t *used, uint32_t *live, uint64_t *largest, unsigned *holes, unsigned *most, uint64_t *lost,
     uint32_t *refused)
 {
+	if (hakios_a505_ready()) {
+		hakios_a505_space(used, live, largest, holes, most, lost, refused);
+		return;
+	}
 	*largest = 0;
 	for (unsigned i = 0; i < gpu_free_count; i++) {
 		if (gpu_free[i].size > *largest) {
@@ -3681,6 +3722,9 @@ static unsigned gpu_unmanaged_said;
 bool
 hakios_gpu_map(uint64_t address, uint64_t phys, bool read_only)
 {
+	if (hakios_a505_ready()) {
+		return hakios_a505_map(address, phys, read_only);
+	}
 	if (gpu_unmanaged_said < 8 && !pmap_valid_page((ppnum_t)(phys >> PAGE_SHIFT))) {
 		gpu_unmanaged_said++;
 		printf("adreno: gpu: %#llx mapped to %#llx%s, a page the kernel does not manage\n", address, phys,
@@ -3692,13 +3736,22 @@ hakios_gpu_map(uint64_t address, uint64_t phys, bool read_only)
 void
 hakios_gpu_mapped(void)
 {
+	if (hakios_a505_ready()) {
+		hakios_a505_mapped();
+		return;
+	}
 	space_commit(&core_space);
 }
 
 bool
 hakios_gpu_unmap(uint64_t address, uint64_t size)
 {
-	uint32_t context = smmu_context(&core_space);
+	uint32_t context;
+
+	if (hakios_a505_ready()) {
+		return hakios_a505_unmap(address, size);
+	}
+	context = smmu_context(&core_space);
 
 	for (uint64_t offset = 0; offset < size; offset += 4096) {
 		space_map(&core_space, address + offset, 0, 0);
@@ -3725,6 +3778,10 @@ hakios_gpu_unmap(uint64_t address, uint64_t size)
 void
 hakios_gpu_to_memory(void *start, uint64_t size)
 {
+	if (hakios_a505_ready()) {
+		hakios_a505_to_memory(start, size);
+		return;
+	}
 	to_memory((vm_offset_t)start, size);
 }
 
@@ -3774,7 +3831,12 @@ SYSCTL_PROC(_kern_hakios, OID_AUTO, gpu_memory, CTLTYPE_STRING | CTLFLAG_RD | CT
 bool
 hakios_gpu_done(uint32_t fence)
 {
-	volatile uint32_t *word = (volatile uint32_t *)(core_scratch.memory + GPU_FENCE_AT);
+	volatile uint32_t *word;
+
+	if (hakios_a505_ready()) {
+		return hakios_a505_done(fence);
+	}
+	word = (volatile uint32_t *)(core_scratch.memory + GPU_FENCE_AT);
 
 	to_memory((vm_offset_t)word, 4);
 	return (int32_t)(*word - fence) >= 0;
@@ -3783,6 +3845,9 @@ hakios_gpu_done(uint32_t fence)
 uint32_t
 hakios_gpu_last(void)
 {
+	if (hakios_a505_ready()) {
+		return hakios_a505_last();
+	}
 	return gpu_fence;
 }
 
@@ -3841,6 +3906,10 @@ gpu_times(void)
 void
 hakios_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7])
 {
+	if (hakios_a505_ready()) {
+		hakios_a505_worked(microseconds, submissions, by);
+		return;
+	}
 	gpu_times();
 	*microseconds = gpu_ticks * 10 / 192;
 	*submissions = gpu_timed_count;
@@ -3905,6 +3974,10 @@ hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 {
 	uint32_t wanted, room = 0;
 
+	if (hakios_a505_ready()) {
+		return hakios_a505_submit(addresses, words, count);
+	}
+
 	if (count > RING_WORDS / 4) {
 		return 0;               /* (more than the ring holds: and 26 + 4 x count wraps from 2^30 on) */
 	}
@@ -3962,6 +4035,10 @@ hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 void
 hakios_gpu_ib(uint64_t ib[2])
 {
+	if (hakios_a505_ready()) {
+		hakios_a505_ib(ib);
+		return;
+	}
 	if (!gpu_kept || !gx_on("where the command processor is")) {
 		ib[0] = ib[1] = 0;
 		return;
@@ -3974,7 +4051,13 @@ hakios_gpu_ib(uint64_t ib[2])
 void
 hakios_gpu_report(const char *why)
 {
-	uint32_t context = smmu_context(&core_space);
+	uint32_t context;
+
+	if (hakios_a505_ready()) {
+		hakios_a505_report(why);
+		return;
+	}
+	context = smmu_context(&core_space);
 
 	if (!gpu_kept) {
 		printf("adreno: gpu: %s: the GPU has been given back: nothing of it is read\n", why);
@@ -4055,6 +4138,10 @@ bool
 hakios_gpu_recover(void)
 {
 	uint32_t fence_status;
+
+	if (hakios_a505_ready()) {
+		return hakios_a505_recover();
+	}
 
 	if (!gpu_kept || !gpu_recover || gpu_gx_lost) {
 		return false;

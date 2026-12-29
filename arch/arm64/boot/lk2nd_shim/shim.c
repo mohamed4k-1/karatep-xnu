@@ -30,8 +30,11 @@ extern void shim_jump_xnu(uint64_t entry_pa, uint64_t boot_args_pa) __attribute_
 #define GICC_OFFSET     0x2000ULL
 #define GICC_SIZE       0x1000ULL
 
-/* Clean DRAM window above TZ/modem/ADSP/FB (below 0x90600000); lk2nd ramoops (0xBFF80000..0xC0000000) is reserved via hakios,ramoops */
+/* Clean DRAM window above TZ/modem/ADSP/FB (below 0x90600000) and rmtfs (ends 0x92280000);
+ * lk2nd ramoops (0xBFF80000..0xC0000000) is reserved via hakios,ramoops. */
+#ifndef XNU_PHYS_BASE
 #define XNU_PHYS_BASE   0xA0000000ULL
+#endif
 #define XNU_WIN_DEFAULT 0x40000000ULL   /* 1 GiB fallback */
 #define XNU_WIN_MAX     0x80000000ULL   /* 2 GiB cap (0xA0000000..0x120000000) */
 #define PANIC_RESERVE   0x00100000ULL
@@ -65,8 +68,12 @@ struct pram_buf {
 #define LC_SEGMENT_64   0x19u
 #define LC_UNIXTHREAD   0x5u
 
+#ifndef STATE_ADDR
 #define STATE_ADDR      0x9FE00000ULL
+#endif
+#ifndef NVRAM_ADDR
 #define NVRAM_ADDR      0x9FE10000ULL
+#endif
 
 struct shim_state {
 	uint32_t col, row;

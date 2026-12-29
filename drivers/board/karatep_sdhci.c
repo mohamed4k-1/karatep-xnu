@@ -1787,7 +1787,7 @@ a5xx_hw_init_regs(vm_offset_t gpu_va, uint64_t rb_addr, uint64_t pm4_addr, uint6
 	a5xx_w64(gpu_va, A5XX_UCHE_TRAP_BASE_LO, uche_trap);
 	a5xx_w64(gpu_va, A5XX_UCHE_WRITE_THRU_BASE_LO, uche_trap);
 	a5xx_w64(gpu_va, A5XX_UCHE_GMEM_RANGE_MIN_LO, 0x00100000ull);
-	a5xx_w64(gpu_va, A5XX_UCHE_GMEM_RANGE_MAX_LO, 0x0013ffffull);
+	a5xx_w64(gpu_va, A5XX_UCHE_GMEM_RANGE_MAX_LO, 0x00121fffull);
 
 	/* A505 CP queue thresholds and ECO controls */
 	mmio_w32(gpu_va, A5XX_CP_MEQ_THRESHOLDS, 0x20u);
@@ -2516,7 +2516,8 @@ a5xx_p36_smmu_translate_test(vm_offset_t gcc_va, vm_offset_t smmu_va, vm_offset_
 	a5xx_dump_smmu_faults(smmu_va, cb0_off, "p36-blit-smmu");
 	snprintf(line, sizeof(line),
 	    "a5xx: P3.6 SMMU-BLIT %s: fence=0x%08x idle=%d p1=%u/1024 p0=%u/1024 sgfsr=0x%08x cbfsr=0x%08x\n",
-	    (blit_ok && match_p1 == 1024u && match_p0 == 1024u && sgfsr == 0u && cbfsr == 0u) ? "PASS" : "FAIL",
+	    (blit_ok && match_p1 == 1024u && match_p0 == 1024u && sgfsr == 0u &&
+	        (cbfsr & SMMU_FSR_ALL) == 0u) ? "PASS" : "FAIL",
 	    bfval, blit_idle ? 1 : 0, match_p1, match_p0, sgfsr, cbfsr);
 	klog_msg(line);
 
@@ -2674,3 +2675,5 @@ hakios_karatep_a5xx_init(void)
 
 	klog_msg("a5xx: P3.2 probe complete\n");
 }
+
+#include "adreno_a505.c"

@@ -35,6 +35,7 @@ extern void hakios_imu_init(void);              /* bsd/dev/board/imu.c */
 extern void hakios_rtc_init(void);              /* bsd/dev/board/rtc.c */
 extern void hakios_karatep_sdhci_init(void);    /* bsd/dev/board/karatep_sdhci.c */
 extern void hakios_karatep_a5xx_init(void);     /* bsd/dev/board/karatep_sdhci.c */
+extern void hakios_a505_init(void);             /* bsd/dev/board/adreno_a505.c */
 
 /* The touch screen: the driver of the controller this board has, if it lists one. */
 static void
@@ -166,6 +167,7 @@ hakios_drivers_init(void)
 	}
 	hakios_karatep_sdhci_init();  /* boot-arg sdhci_msm=1: karatep RO eMMC/SD/ft5x06 probes */
 	hakios_karatep_a5xx_init();   /* a5xx=1..8: Adreno 505, CP_BLIT & Stage-1 SMMU */
+	hakios_a505_init();           /* adreno_a505=1: Adreno 505 GPU + HakiosGPU */
 #if APFS
 	if (CONFIG_APFS_CHECK) {
 		hakios_apfs_check_init();  /* mounts and walks /dev/rvblk0 once userland has /private/var up */
