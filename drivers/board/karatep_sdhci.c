@@ -24,9 +24,14 @@
 #include <sys/disk.h>
 #include <sys/stat.h>
 #include <sys/systm.h>
+#include <vm/vm_kern.h>
+#include <vm/vm_kern_xnu.h>
+
+#include "cache.h"
+#include "karatep_a5xx_fw.h"
+#include "kernel.h"
 
 extern void loader_log_line(const char *line);
-extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 
 /* msm8937.dtsi verified addresses */
 #define SDHC1_CORE_BASE         0x07824000ULL
@@ -1476,14 +1481,16 @@ hakios_karatep_sdhci_init(void)
 }
 
 /*
- * P3.2: Adreno 505 (MSM8937) bring-up probe.
+ * P3.3: Adreno 505 (MSM8937) bring-up probe & first CP_MEM_WRITE fence.
  * Boot-arg a5xx=<mode> (default 0 = off):
  *   1: enable OXILI/BIMC clocks (incl. gcc_bimc_gfx_clk 0x59034) and read gpu@1c00000
  *   2: mode 1 + enable smmu_cfg and read smmu@1c40000 (after GPU reads)
  *   3: mode 1 + write RBBM_SECVID_TRUST_CNTL=0 and read back (skips SMMU)
  *   4: both smmu@1c40000 read and RBBM_SECVID_TRUST_CNTL=0 write
- * Verified offsets from msm8937.dtsi, gcc-msm8917.c, a5xx_gpu.c, and a5xx.xml.
- * Zero DMA, zero firmware upload.
+ *   5: load a530_{pm4,pfp}.fw, minimal a5xx_hw_init (SMMU bypass PA), submit
+ *      CP_ME_INIT + CP_NOP + CP_MEM_WRITE(0xCAFE5050) and poll fence + RPTR
+ * Verified offsets from msm8937.dtsi, gcc-msm8917.c, a5xx_gpu.c,
+ * torvalds/linux a5xx.xml, and adreno_pm4.xml.
  */
 #define A5XX_GPU_BASE                   0x01c00000ULL
 #define A5XX_GPU_SIZE                   0x00040000ULL
@@ -1512,17 +1519,107 @@ hakios_karatep_sdhci_init(void)
 #define SMMU_IDR1                       0x0024u
 #define SMMU_IDR7                       0x003cu
 
-/* A5xx registers (byte offsets = a5xx.xml word offset * 4) */
+/* A5xx registers (byte offsets = torvalds/linux a5xx.xml word offset * 4) */
+#define A5XX_RBBM_INTERFACE_HANG_INT_CNTL (0x002fu * 4u)
+#define A5XX_RBBM_INT_0_MASK            (0x0038u * 4u)
+#define A5XX_RBBM_SW_RESET_CMD          (0x0043u * 4u)
+#define A5XX_RBBM_AHB_CNTL0             (0x0093u * 4u)
+#define A5XX_RBBM_AHB_CNTL1             (0x0094u * 4u)
+#define A5XX_RBBM_AHB_CNTL2             (0x0095u * 4u)
+#define A5XX_RBBM_PERFCTR_CNTL          (0x0464u * 4u)
+#define A5XX_RBBM_PERFCTR_RBBM_SEL_0    (0x046bu * 4u)
+#define A5XX_RBBM_PERFCTR_GPU_BUSY_MASKED (0x046fu * 4u)
 #define A5XX_RBBM_ALWAYSON_COUNTER_LO   (0x04d2u * 4u)
 #define A5XX_RBBM_ALWAYSON_COUNTER_HI   (0x04d3u * 4u)
 #define A5XX_RBBM_INT_0_STATUS          (0x04e1u * 4u)
 #define A5XX_RBBM_STATUS                (0x04f5u * 4u)
 #define A5XX_RBBM_STATUS3               (0x0530u * 4u)
 #define A5XX_CP_RB_BASE                 (0x0800u * 4u)
+#define A5XX_CP_RB_BASE_HI              (0x0801u * 4u)
+#define A5XX_CP_RB_CNTL                 (0x0802u * 4u)
 #define A5XX_CP_RB_RPTR                 (0x0806u * 4u)
 #define A5XX_CP_RB_WPTR                 (0x0807u * 4u)
+#define A5XX_CP_ROQ_THRESHOLDS_1        (0x081fu * 4u)
+#define A5XX_CP_ROQ_THRESHOLDS_2        (0x0820u * 4u)
+#define A5XX_CP_MEQ_THRESHOLDS          (0x0825u * 4u)
+#define A5XX_CP_MERCIU_SIZE             (0x0826u * 4u)
+#define A5XX_CP_PFP_ME_CNTL             (0x0832u * 4u)
+#define A5XX_CP_CHICKEN_DBG             (0x0833u * 4u)
+#define A5XX_CP_PFP_INSTR_BASE_LO       (0x0835u * 4u)
+#define A5XX_CP_PFP_INSTR_BASE_HI       (0x0836u * 4u)
+#define A5XX_CP_ME_INSTR_BASE_LO        (0x0838u * 4u)
+#define A5XX_CP_ME_INSTR_BASE_HI        (0x0839u * 4u)
+#define A5XX_CP_ADDR_MODE_CNTL          (0x0860u * 4u)
+#define A5XX_CP_PROTECT(i)              ((0x0880u + (uint32_t)(i)) * 4u)
+#define A5XX_CP_PROTECT_CNTL            (0x08a0u * 4u)
+#define A5XX_CP_HW_FAULT                (0x0b1au * 4u)
+#define A5XX_CP_PROTECT_STATUS          (0x0b1cu * 4u)
+#define A5XX_CP_PERFCTR_CP_SEL_0        (0x0bb0u * 4u)
+#define A5XX_VSC_ADDR_MODE_CNTL         (0x0bc1u * 4u)
+#define A5XX_GRAS_ADDR_MODE_CNTL        (0x0c81u * 4u)
+#define A5XX_RB_DBG_ECO_CNTL            (0x0cc4u * 4u)
+#define A5XX_RB_ADDR_MODE_CNTL          (0x0cc5u * 4u)
+#define A5XX_PC_DBG_ECO_CNTL            (0x0d00u * 4u)
+#define A5XX_PC_ADDR_MODE_CNTL          (0x0d01u * 4u)
+#define A5XX_HLSQ_ADDR_MODE_CNTL        (0x0e05u * 4u)
+#define A5XX_VFD_ADDR_MODE_CNTL         (0x0e41u * 4u)
+#define A5XX_VPC_DBG_ECO_CNTL           (0x0e60u * 4u)
+#define A5XX_VPC_ADDR_MODE_CNTL         (0x0e61u * 4u)
+#define A5XX_UCHE_ADDR_MODE_CNTL        (0x0e80u * 4u)
+#define A5XX_UCHE_MODE_CNTL             (0x0e81u * 4u)
+#define A5XX_UCHE_WRITE_THRU_BASE_LO    (0x0e87u * 4u)
+#define A5XX_UCHE_WRITE_THRU_BASE_HI    (0x0e88u * 4u)
+#define A5XX_UCHE_TRAP_BASE_LO          (0x0e89u * 4u)
+#define A5XX_UCHE_TRAP_BASE_HI          (0x0e8au * 4u)
+#define A5XX_UCHE_GMEM_RANGE_MIN_LO     (0x0e8bu * 4u)
+#define A5XX_UCHE_GMEM_RANGE_MIN_HI     (0x0e8cu * 4u)
+#define A5XX_UCHE_GMEM_RANGE_MAX_LO     (0x0e8du * 4u)
+#define A5XX_UCHE_GMEM_RANGE_MAX_HI     (0x0e8eu * 4u)
+#define A5XX_UCHE_CACHE_WAYS            (0x0e96u * 4u)
+#define A5XX_SP_ADDR_MODE_CNTL          (0x0ec1u * 4u)
+#define A5XX_TPL1_ADDR_MODE_CNTL        (0x0f01u * 4u)
+#define A5XX_VBIF_ROUND_ROBIN_QOS_ARB   (0x3049u * 4u)
 #define A5XX_RBBM_SECVID_TRUST_CONFIG   (0xf000u * 4u)
 #define A5XX_RBBM_SECVID_TRUST_CNTL     (0xf400u * 4u)
+#define A5XX_RBBM_SECVID_TSB_TRUSTED_BASE_LO (0xf800u * 4u)
+#define A5XX_RBBM_SECVID_TSB_TRUSTED_BASE_HI (0xf801u * 4u)
+#define A5XX_RBBM_SECVID_TSB_TRUSTED_SIZE    (0xf802u * 4u)
+#define A5XX_RBBM_SECVID_TSB_CNTL            (0xf803u * 4u)
+#define A5XX_RBBM_SECVID_TSB_ADDR_MODE_CNTL  (0xf810u * 4u)
+
+#define A5XX_PROTECT_RW_L2(_reg, _log2) \
+	((1u << 30) | (1u << 29) | (((uint32_t)(_log2) & 0x1fu) << 24) | (((uint32_t)(_reg) << 2) & 0xfffffu))
+
+/* PM4 Type-7 packets (torvalds/linux adreno_pm4.xml & adreno_gpu.h) */
+#define A5XX_CP_TYPE7_PKT               0x70000000u
+#define A5XX_CP_NOP                     0x10u
+#define A5XX_CP_WAIT_FOR_IDLE           0x26u
+#define A5XX_CP_MEM_WRITE               0x3du
+#define A5XX_CP_ME_INIT                 0x48u
+#define A5XX_CP_RB_CNTL_32K_NO_UPDATE   (12u | (2u << 8) | (1u << 27))
+#define A5XX_FENCE_INIT                 0xDEADBEEFu
+#define A5XX_FENCE_MAGIC                0xCAFE5050u
+
+static inline uint32_t
+a5xx_pm4_parity(uint32_t val)
+{
+	return (0x9669u >> (0xfu & (val ^ (val >> 4) ^ (val >> 8) ^ (val >> 12) ^
+	    (val >> 16) ^ (val >> 20) ^ (val >> 24) ^ (val >> 28)))) & 1u;
+}
+
+static inline uint32_t
+a5xx_pkt7(uint32_t opcode, uint32_t cnt)
+{
+	return A5XX_CP_TYPE7_PKT | (cnt & 0x7fffu) | (a5xx_pm4_parity(cnt) << 15) |
+	    ((opcode & 0x7fu) << 16) | (a5xx_pm4_parity(opcode) << 23);
+}
+
+static inline void
+a5xx_w64(vm_offset_t gpu_va, uint32_t lo_off, uint64_t val)
+{
+	mmio_w32(gpu_va, lo_off, (uint32_t)(val & 0xffffffffu));
+	mmio_w32(gpu_va, lo_off + 4u, (uint32_t)(val >> 32));
+}
 
 static bool
 a5xx_gdsc_on(vm_offset_t gcc_va, uint32_t off, const char *name)
@@ -1588,6 +1685,254 @@ a5xx_log_r32(vm_offset_t base, uint32_t off, const char *label)
 	return v;
 }
 
+static void
+a5xx_dump_cp_state(vm_offset_t gpu_va, const char *tag)
+{
+	char line[220];
+
+	__asm__ volatile ("dsb sy" ::: "memory");
+	snprintf(line, sizeof(line),
+	    "a5xx: [%s] st=0x%08x st3=0x%08x int0=0x%08x rptr=%u wptr=%u hwf=0x%08x prot=0x%08x trust=0x%08x\n",
+	    tag,
+	    mmio_r32(gpu_va, A5XX_RBBM_STATUS),
+	    mmio_r32(gpu_va, A5XX_RBBM_STATUS3),
+	    mmio_r32(gpu_va, A5XX_RBBM_INT_0_STATUS),
+	    mmio_r32(gpu_va, A5XX_CP_RB_RPTR),
+	    mmio_r32(gpu_va, A5XX_CP_RB_WPTR),
+	    mmio_r32(gpu_va, A5XX_CP_HW_FAULT),
+	    mmio_r32(gpu_va, A5XX_CP_PROTECT_STATUS),
+	    mmio_r32(gpu_va, A5XX_RBBM_SECVID_TRUST_CNTL));
+	klog_msg(line);
+	__asm__ volatile ("dsb sy" ::: "memory");
+}
+
+static bool
+a5xx_wait_cp_idle(vm_offset_t gpu_va, uint32_t wptr, uint32_t timeout_ms)
+{
+	uint64_t until = cntvct_deadline_ms(timeout_ms);
+
+	for (;;) {
+		uint32_t rptr = mmio_r32(gpu_va, A5XX_CP_RB_RPTR);
+		uint32_t st = mmio_r32(gpu_va, A5XX_RBBM_STATUS);
+		if (rptr == wptr && (st & ~1u) == 0u) {
+			return true;
+		}
+		if (__builtin_arm_rsr64("CNTVCT_EL0") >= until) {
+			return false;
+		}
+		__asm__ volatile ("yield");
+	}
+}
+
+static void
+a5xx_p33_fence_test(vm_offset_t gpu_va)
+{
+	const vm_size_t dma_bytes = 0x28000u; /* 160 KB: guarantees 32 KB-aligned 32 KB RB + fw + fence */
+	vm_offset_t dma_va = 0;
+	char line[200];
+
+	klog_msg("a5xx: P3.3 starting minimal a5xx_hw_init + CP_ME_INIT + CP_NOP + CP_MEM_WRITE\n");
+	if (kmem_alloc_contig(kernel_map, &dma_va, dma_bytes, PAGE_MASK, 0, 0,
+	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS || dma_va == 0) {
+		klog_msg("a5xx: P3.3 kmem_alloc_contig failed\n");
+		return;
+	}
+	uint64_t dma_pa = kvtophys(dma_va);
+	if (dma_pa == 0) {
+		klog_msg("a5xx: P3.3 kvtophys returned 0\n");
+		kmem_free(kernel_map, dma_va, dma_bytes);
+		return;
+	}
+	for (vm_size_t off = PAGE_SIZE; off < dma_bytes; off += PAGE_SIZE) {
+		uint64_t p = kvtophys(dma_va + off);
+		if (p != dma_pa + off) {
+			snprintf(line, sizeof(line), "a5xx: P3.3 DMA non-contiguous at +0x%lx (%#llx != %#llx)\n",
+			    (unsigned long)off, (unsigned long long)p, (unsigned long long)(dma_pa + off));
+			klog_msg(line);
+			kmem_free(kernel_map, dma_va, dma_bytes);
+			return;
+		}
+	}
+
+	uint64_t rb_off = (0x8000ull - (dma_pa & 0x7fffull)) & 0x7fffull;
+	vm_offset_t rb_va = dma_va + (vm_offset_t)rb_off;
+	uint64_t rb_pa = dma_pa + rb_off;
+	vm_offset_t pm4_va = rb_va + 0x8000u;
+	uint64_t pm4_pa = rb_pa + 0x8000u;
+	vm_offset_t pfp_va = rb_va + 0x10000u;
+	uint64_t pfp_pa = rb_pa + 0x10000u;
+	volatile uint32_t *fence = (volatile uint32_t *)(rb_va + 0x18000u);
+	uint64_t fence_pa = rb_pa + 0x18000u;
+	uint32_t *rb = (uint32_t *)rb_va;
+
+	memcpy((void *)pm4_va, a530_pm4_fw, sizeof(a530_pm4_fw));
+	memcpy((void *)pfp_va, a530_pfp_fw, sizeof(a530_pfp_fw));
+	*fence = A5XX_FENCE_INIT;
+	hakios_cache_flush(dma_va, dma_va + dma_bytes);
+
+	snprintf(line, sizeof(line),
+	    "a5xx: P3.3 dma rb=%#llx pm4=%#llx(%luB) pfp=%#llx(%luB) fence=%#llx(init=0x%08x)\n",
+	    (unsigned long long)rb_pa,
+	    (unsigned long long)pm4_pa, (unsigned long)sizeof(a530_pm4_fw),
+	    (unsigned long long)pfp_pa, (unsigned long)sizeof(a530_pfp_fw),
+	    (unsigned long long)fence_pa, *fence);
+	klog_msg(line);
+	__asm__ volatile ("dsb sy" ::: "memory");
+
+	/* Minimal a5xx_hw_init (matching karatep-mainline/linux a5xx_gpu.c:709-971) */
+	mmio_w32(gpu_va, A5XX_RBBM_SW_RESET_CMD, 1u);
+	(void)mmio_r32(gpu_va, A5XX_RBBM_SW_RESET_CMD);
+	mmio_w32(gpu_va, A5XX_RBBM_SW_RESET_CMD, 0u);
+	hakios_barrier();
+
+	mmio_w32(gpu_va, A5XX_VBIF_ROUND_ROBIN_QOS_ARB, 0x3u);
+	mmio_w32(gpu_va, A5XX_RBBM_PERFCTR_GPU_BUSY_MASKED, 0xffffffffu);
+	mmio_w32(gpu_va, A5XX_RBBM_AHB_CNTL0, 0x1u);
+	mmio_w32(gpu_va, A5XX_RBBM_INTERFACE_HANG_INT_CNTL, (1u << 30) | 0xffffu);
+	mmio_w32(gpu_va, A5XX_RBBM_PERFCTR_CNTL, 0x1u);
+	mmio_w32(gpu_va, A5XX_CP_PERFCTR_CP_SEL_0, 0u);
+	mmio_w32(gpu_va, A5XX_RBBM_PERFCTR_RBBM_SEL_0, 6u);
+	mmio_w32(gpu_va, A5XX_UCHE_CACHE_WAYS, 0x2u);
+
+	const uint64_t uche_trap = 0x0001ffffffff0000ull;
+	a5xx_w64(gpu_va, A5XX_UCHE_TRAP_BASE_LO, uche_trap);
+	a5xx_w64(gpu_va, A5XX_UCHE_WRITE_THRU_BASE_LO, uche_trap);
+	a5xx_w64(gpu_va, A5XX_UCHE_GMEM_RANGE_MIN_LO, 0x00100000ull);
+	a5xx_w64(gpu_va, A5XX_UCHE_GMEM_RANGE_MAX_LO, 0x0013ffffull);
+
+	/* A505 CP queue thresholds and ECO controls */
+	mmio_w32(gpu_va, A5XX_CP_MEQ_THRESHOLDS, 0x20u);
+	mmio_w32(gpu_va, A5XX_CP_MERCIU_SIZE, 0x400u);
+	mmio_w32(gpu_va, A5XX_CP_ROQ_THRESHOLDS_2, 0x40000030u);
+	mmio_w32(gpu_va, A5XX_CP_ROQ_THRESHOLDS_1, 0x20100d0au);
+	mmio_w32(gpu_va, A5XX_PC_DBG_ECO_CNTL, (0x100u << 11) | (0x100u << 22));
+	mmio_w32(gpu_va, A5XX_RB_DBG_ECO_CNTL, mmio_r32(gpu_va, A5XX_RB_DBG_ECO_CNTL) | (1u << 9));
+	mmio_w32(gpu_va, A5XX_UCHE_MODE_CNTL, (1u << 29));
+	mmio_w32(gpu_va, A5XX_CP_CHICKEN_DBG, 0x02000000u);
+	mmio_w32(gpu_va, A5XX_RBBM_AHB_CNTL1, 0xa6ffffffu);
+	mmio_w32(gpu_va, A5XX_RBBM_AHB_CNTL2, 0x0000003fu);
+	mmio_w32(gpu_va, A5XX_VPC_DBG_ECO_CNTL, mmio_r32(gpu_va, A5XX_VPC_DBG_ECO_CNTL) | (1u << 10));
+
+	/* Register protection table matching a5xx_gpu.c:866-907 */
+	mmio_w32(gpu_va, A5XX_CP_PROTECT_CNTL, 0x7u);
+	mmio_w32(gpu_va, A5XX_CP_PROTECT(0), A5XX_PROTECT_RW_L2(0x04, 2));
+	mmio_w32(gpu_va, A5XX_CP_PROTECT(1), A5XX_PROTECT_RW_L2(0x08, 3));
+	mmio_w32(gpu_va, A5XX_CP_PROTECT(2), A5XX_PROTECT_RW_L2(0x10, 4));
+	mmio_w32(gpu_va, A5XX_CP_PROTECT(3), A5XX_PROTECT_RW_L2(0x20, 5));
+	mmio_w32(gpu_va, A5XX_CP_PROTECT(4), A5XX_PROTECT_RW_L2(0x40, 6));
+	mmio_w32(gpu_va, A5XX_CP_PROTECT(5), A5XX_PROTECT_RW_L2(0x80, 6));
+	mmio_w32(gpu_va, A5XX_CP_PROTECT(6), A5XX_PROTECT_RW_L2(0xf800, 4));
+	mmio_w32(gpu_va, A5XX_CP_PROTECT(7), A5XX_PROTECT_RW_L2(0xf400, 1));
+	mmio_w32(gpu_va, A5XX_CP_PROTECT(8), A5XX_PROTECT_RW_L2(0x800, 6));
+	mmio_w32(gpu_va, A5XX_CP_PROTECT(9), A5XX_PROTECT_RW_L2(0x840, 3));
+	mmio_w32(gpu_va, A5XX_CP_PROTECT(10), A5XX_PROTECT_RW_L2(0x880, 5));
+	mmio_w32(gpu_va, A5XX_CP_PROTECT(11), A5XX_PROTECT_RW_L2(0xaa0, 0));
+	mmio_w32(gpu_va, A5XX_CP_PROTECT(12), A5XX_PROTECT_RW_L2(0xcc0, 0));
+	mmio_w32(gpu_va, A5XX_CP_PROTECT(13), A5XX_PROTECT_RW_L2(0xcf0, 1));
+	mmio_w32(gpu_va, A5XX_CP_PROTECT(14), A5XX_PROTECT_RW_L2(0xe68, 3));
+	mmio_w32(gpu_va, A5XX_CP_PROTECT(15), A5XX_PROTECT_RW_L2(0xe70, 4));
+	mmio_w32(gpu_va, A5XX_CP_PROTECT(16), A5XX_PROTECT_RW_L2(0xe80, 4));
+	mmio_w32(gpu_va, A5XX_CP_PROTECT(17), A5XX_PROTECT_RW_L2(0x10000, 15));
+
+	mmio_w32(gpu_va, A5XX_RBBM_SECVID_TSB_CNTL, 0u);
+	a5xx_w64(gpu_va, A5XX_RBBM_SECVID_TSB_TRUSTED_BASE_LO, 0u);
+	mmio_w32(gpu_va, A5XX_RBBM_SECVID_TSB_TRUSTED_SIZE, 0u);
+
+	/* 64-bit addressing mode across all GPU blocks */
+	mmio_w32(gpu_va, A5XX_CP_ADDR_MODE_CNTL, 1u);
+	mmio_w32(gpu_va, A5XX_VSC_ADDR_MODE_CNTL, 1u);
+	mmio_w32(gpu_va, A5XX_GRAS_ADDR_MODE_CNTL, 1u);
+	mmio_w32(gpu_va, A5XX_RB_ADDR_MODE_CNTL, 1u);
+	mmio_w32(gpu_va, A5XX_PC_ADDR_MODE_CNTL, 1u);
+	mmio_w32(gpu_va, A5XX_HLSQ_ADDR_MODE_CNTL, 1u);
+	mmio_w32(gpu_va, A5XX_VFD_ADDR_MODE_CNTL, 1u);
+	mmio_w32(gpu_va, A5XX_VPC_ADDR_MODE_CNTL, 1u);
+	mmio_w32(gpu_va, A5XX_UCHE_ADDR_MODE_CNTL, 1u);
+	mmio_w32(gpu_va, A5XX_SP_ADDR_MODE_CNTL, 1u);
+	mmio_w32(gpu_va, A5XX_TPL1_ADDR_MODE_CNTL, 1u);
+	mmio_w32(gpu_va, A5XX_RBBM_SECVID_TSB_ADDR_MODE_CNTL, 1u);
+
+	a5xx_w64(gpu_va, A5XX_CP_ME_INSTR_BASE_LO, pm4_pa);
+	a5xx_w64(gpu_va, A5XX_CP_PFP_INSTR_BASE_LO, pfp_pa);
+	a5xx_w64(gpu_va, A5XX_CP_RB_BASE, rb_pa);
+	mmio_w32(gpu_va, A5XX_CP_RB_CNTL, A5XX_CP_RB_CNTL_32K_NO_UPDATE);
+	mmio_w32(gpu_va, A5XX_CP_RB_WPTR, 0u);
+	mmio_w32(gpu_va, A5XX_RBBM_INT_0_MASK, 0u);
+	hakios_barrier();
+
+	a5xx_dump_cp_state(gpu_va, "pre-me-init");
+
+	/* Stage A: release PFP/ME and submit CP_ME_INIT (A505 workaround 0x0b) */
+	uint32_t wptr = 0;
+	rb[wptr++] = a5xx_pkt7(A5XX_CP_ME_INIT, 8);
+	rb[wptr++] = 0x0000002fu;
+	rb[wptr++] = 0x00000003u;
+	rb[wptr++] = 0x20000000u;
+	rb[wptr++] = 0x00000000u;
+	rb[wptr++] = 0x00000000u;
+	rb[wptr++] = 0x0000000bu;
+	rb[wptr++] = 0x00000000u;
+	rb[wptr++] = 0x00000000u;
+	hakios_cache_clean(rb_va, rb_va + 0x100u);
+
+	klog_msg("a5xx: P3.3 releasing CP_PFP_ME_CNTL=0 and submitting CP_ME_INIT\n");
+	hakios_barrier();
+	mmio_w32(gpu_va, A5XX_CP_PFP_ME_CNTL, 0u);
+	hakios_barrier();
+	mmio_w32(gpu_va, A5XX_CP_RB_WPTR, wptr);
+	hakios_barrier();
+
+	bool me_ok = a5xx_wait_cp_idle(gpu_va, wptr, 50u);
+	a5xx_dump_cp_state(gpu_va, me_ok ? "post-me-init-ok" : "post-me-init-timeout");
+	if (!me_ok) {
+		klog_msg("a5xx: P3.3 CP_ME_INIT timed out; stopping before CP_MEM_WRITE\n");
+		return;
+	}
+
+	/* Stage B: drop secure mode (proven writable on A505) and submit CP_NOP + CP_MEM_WRITE */
+	mmio_w32(gpu_va, A5XX_RBBM_SECVID_TRUST_CNTL, 0u);
+	hakios_barrier();
+
+	uint32_t w_start = wptr;
+	rb[wptr++] = a5xx_pkt7(A5XX_CP_NOP, 1);
+	rb[wptr++] = 0x00000000u;
+	rb[wptr++] = a5xx_pkt7(A5XX_CP_MEM_WRITE, 3);
+	rb[wptr++] = (uint32_t)(fence_pa & 0xffffffffu);
+	rb[wptr++] = (uint32_t)(fence_pa >> 32);
+	rb[wptr++] = A5XX_FENCE_MAGIC;
+	rb[wptr++] = a5xx_pkt7(A5XX_CP_WAIT_FOR_IDLE, 0);
+	hakios_cache_clean(rb_va + w_start * 4u, rb_va + wptr * 4u + 64u);
+	hakios_cache_flush((uintptr_t)fence, (uintptr_t)fence + 64u);
+
+	klog_msg("a5xx: P3.3 submitting CP_NOP + CP_MEM_WRITE(0xCAFE5050) + CP_WAIT_FOR_IDLE\n");
+	mmio_w32(gpu_va, A5XX_CP_RB_WPTR, wptr);
+	hakios_barrier();
+
+	bool fence_ok = false;
+	uint32_t fval = A5XX_FENCE_INIT;
+	uint64_t until = cntvct_deadline_ms(50u);
+	for (;;) {
+		hakios_cache_invalidate((uintptr_t)fence, (uintptr_t)fence + 64u);
+		fval = *fence;
+		if (fval == A5XX_FENCE_MAGIC) {
+			fence_ok = true;
+			break;
+		}
+		if (__builtin_arm_rsr64("CNTVCT_EL0") >= until) {
+			break;
+		}
+		__asm__ volatile ("yield");
+	}
+	bool idle_ok = a5xx_wait_cp_idle(gpu_va, wptr, 20u);
+	a5xx_dump_cp_state(gpu_va, fence_ok ? "post-fence-ok" : "post-fence-timeout");
+	snprintf(line, sizeof(line),
+	    "a5xx: P3.3 FENCE %s: fence=0x%08x (expect 0x%08x) idle=%d rptr=%u wptr=%u\n",
+	    fence_ok ? "PASS" : "TIMEOUT", fval, A5XX_FENCE_MAGIC, idle_ok ? 1 : 0,
+	    mmio_r32(gpu_va, A5XX_CP_RB_RPTR), wptr);
+	klog_msg(line);
+	__asm__ volatile ("dsb sy" ::: "memory");
+}
+
 void hakios_karatep_a5xx_init(void);
 void
 hakios_karatep_a5xx_init(void)
@@ -1601,8 +1946,8 @@ hakios_karatep_a5xx_init(void)
 	bool probe_smmu = (mode == 2 || mode == 4);
 	bool test_untrust = (mode == 3 || mode == 4);
 	snprintf(line, sizeof(line),
-	    "a5xx: P3.2 Adreno 505 probe (a5xx=%u smmu=%d untrust=%d, zero DMA/fw)\n",
-	    mode, probe_smmu ? 1 : 0, test_untrust ? 1 : 0);
+	    "a5xx: P3.3 Adreno 505 probe (a5xx=%u smmu=%d untrust=%d fence=%d)\n",
+	    mode, probe_smmu ? 1 : 0, test_untrust ? 1 : 0, mode == 5 ? 1 : 0);
 	klog_msg(line);
 	__asm__ volatile ("dsb sy" ::: "memory");
 
@@ -1652,6 +1997,12 @@ hakios_karatep_a5xx_init(void)
 	    GCC_OXILI_GFX3D_CBCR, "oxili_gfx3d");
 	if (!gx_on || !ahb_clk || !bimc_clk || !gfx3d_clk) {
 		klog_msg("a5xx: GPU power/clocks incomplete; skipping gpu@1c00000 reads safely\n");
+		return;
+	}
+
+	if (mode == 5) {
+		a5xx_p33_fence_test(gpu_va);
+		klog_msg("a5xx: P3.3 probe complete\n");
 		return;
 	}
 
