@@ -81,7 +81,7 @@ jobs:
           done
           if [ "\$linking" = 1 ]; then
             exec "$L/clang" -target arm64-apple-ios13.0 -isysroot "$SDK" -D_DARWIN_C_SOURCE \
-              -fuse-ld="$L/ld64.lld" -Wl,-no_fixup_chains -Wl,-no_adhoc_codesign "\$@"
+              --ld-path="$L/ld64.lld" -Wl,-no_fixup_chains -Wl,-no_adhoc_codesign "\$@"
           else
             exec "$L/clang" -target arm64-apple-ios13.0 -isysroot "$SDK" -D_DARWIN_C_SOURCE "\$@"
           fi
@@ -94,13 +94,17 @@ jobs:
           done
           if [ "\$linking" = 1 ]; then
             exec "$L/clang++" -target arm64-apple-ios13.0 -isysroot "$SDK" -D_DARWIN_C_SOURCE \
-              -fuse-cxa-atexit -fuse-ld="$L/ld64.lld" -Wl,-no_fixup_chains -Wl,-no_adhoc_codesign "\$@"
+              -fuse-cxa-atexit --ld-path="$L/ld64.lld" -Wl,-no_fixup_chains -Wl,-no_adhoc_codesign "\$@"
           else
             exec "$L/clang++" -target arm64-apple-ios13.0 -isysroot "$SDK" -D_DARWIN_C_SOURCE \
               -fuse-cxa-atexit "\$@"
           fi
           WRAP
           chmod +x wrappers/ios-cc wrappers/ios-cxx
+
+          # Sanity-check cross link before running meson.
+          echo 'int main(void){return 0;}' | ./wrappers/ios-cc -x c - -o /tmp/ios-link-test
+          rm -f /tmp/ios-link-test
 
           cat > cross-arm64.ini <<INI
           [binaries]
@@ -124,7 +128,7 @@ jobs:
           INI
 
           # Work around Ubuntu meson check if needed; also capture full setup/build logs.
-          meson setup build-arm64 "mesa-$VERSION" --cross-file cross-arm64.ini --wrap-mode=nofallback \
+          if ! meson setup build-arm64 "mesa-$VERSION" --cross-file cross-arm64.ini --wrap-mode=nofallback \
             --prefix=/hakios --libdir=lib --buildtype=release -Db_ndebug=true \
             -Dplatforms= -Dgallium-drivers=softpipe,freedreno -Dfreedreno-kmds=msm -Dvulkan-drivers= \
             -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dosmesa=true -Dllvm=disabled \
@@ -132,7 +136,12 @@ jobs:
             -Dzstd=disabled -Dxmlconfig=disabled -Dexpat=disabled -Dshader-cache=disabled \
             -Dvalgrind=disabled -Dlibunwind=disabled -Dglvnd=disabled -Dvideo-codecs= \
             -Dtools= -Dgallium-vdpau=disabled -Dgallium-va=disabled -Dgallium-xa=disabled \
-            -Dlmsensors=disabled -Dbuild-tests=false 2>&1 | tee "$RUNNER_TEMP/meson-setup.log"
+            -Dlmsensors=disabled -Dbuild-tests=false 2>&1 | tee "$RUNNER_TEMP/meson-setup.log"; then
+            cp build-arm64/meson-logs/meson-log.txt "$RUNNER_TEMP/meson-log.txt" 2>/dev/null || true
+            tail -n 80 "$RUNNER_TEMP/meson-log.txt" 2>/dev/null || true
+            exit 1
+          fi
+          cp build-arm64/meson-logs/meson-log.txt "$RUNNER_TEMP/meson-log.txt" 2>/dev/null || true
 
           ninja -C build-arm64 -j"$(nproc)" src/gallium/targets/osmesa/libOSMesa.8.dylib 2>&1 | tee "$RUNNER_TEMP/ninja-osmesa.log"
 
@@ -159,5 +168,6 @@ jobs:
           path: |
             ${{ runner.temp }}/mesa-a505-out/*.dylib
             ${{ runner.temp }}/meson-setup.log
+            ${{ runner.temp }}/meson-log.txt
             ${{ runner.temp }}/ninja-osmesa.log
           if-no-files-found: ignore
