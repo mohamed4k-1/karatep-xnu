@@ -45,6 +45,14 @@ extern void hakios_tl(const char *format, ...) __printflike(1, 2);
 #define A505_CP_REG_TO_MEM              0x3eu
 #define A505_CP_INDIRECT_BUFFER         0x3fu
 
+#define A505_GCC_GPLL0_MODE             0x21000u
+#define A505_GCC_GPLL0_ACTIVE           (1u << 30)      /* msm8937_clock_override() */
+#define A505_GCC_APCS_GPLL_ENA_VOTE     0x45000u
+#define A505_GCC_GFX3D_CFG_RCGR         0x59004u        /* gcc_gfx3d_map: P_XO=0, P_GPLL0=1 */
+#define A505_GCC_RCG_UPDATE             (1u << 0)
+#define A505_GCC_RCG_SRC_SEL_MASK       (0x7u << 8)
+#define A505_GCC_RCG_SRC_DIV_MASK       0x1fu
+
 #define A505_RING_WORDS                 8192u           /* 32 KB: A5XX_CP_RB_CNTL_32K_NO_UPDATE */
 #define A505_VA_RB                      0x01000000ull   /* 8 pages = 32 KB */
 #define A505_VA_PM4                     0x01008000ull   /* 5 pages = 20 KB (RO) */
@@ -688,6 +696,82 @@ hakios_a505_quiesce(void)
 	a505_is_ready = false;
 }
 
+static void
+a505_set_gfx3d_clk(uint32_t mhz)
+{
+	uint32_t src_sel = 0u, pre_div = 0u, actual_mhz = 19u;
+	uint32_t pre_cmd, pre_cfg, post_cmd, post_cfg, gpll0_mode;
+	char line[160];
+
+	/* ftbl_gfx3d_clk_src_msm8937 (GPLL0 = 800 MHz, pre_div = 2*div - 1). */
+	switch (mhz) {
+	case 19u:
+	case 0u:
+		src_sel = 0u;
+		pre_div = 0u;
+		actual_mhz = 19u;
+		break;
+	case 266u:
+		src_sel = 1u;
+		pre_div = 5u;
+		actual_mhz = 266u;
+		break;
+	case 320u:
+		src_sel = 1u;
+		pre_div = 4u;
+		actual_mhz = 320u;
+		break;
+	case 400u:
+		src_sel = 1u;
+		pre_div = 3u;
+		actual_mhz = 400u;
+		break;
+	case 200u:
+	default:
+		/* Below 216 MHz SVS OPP so no VDDCX bump is required. */
+		src_sel = 1u;
+		pre_div = 7u;
+		actual_mhz = 200u;
+		break;
+	}
+
+	gpll0_mode = mmio_r32(a505_gcc_va, A505_GCC_GPLL0_MODE);
+	pre_cmd = mmio_r32(a505_gcc_va, GCC_GFX3D_CMD_RCGR);
+	pre_cfg = mmio_r32(a505_gcc_va, A505_GCC_GFX3D_CFG_RCGR);
+	if (src_sel == 1u && (gpll0_mode & A505_GCC_GPLL0_ACTIVE) == 0u) {
+		uint32_t vote = mmio_r32(a505_gcc_va, A505_GCC_APCS_GPLL_ENA_VOTE);
+		mmio_w32(a505_gcc_va, A505_GCC_APCS_GPLL_ENA_VOTE, vote | 1u);
+		uint64_t pll_until = cntvct_deadline_ms(5u);
+		while ((mmio_r32(a505_gcc_va, A505_GCC_GPLL0_MODE) & A505_GCC_GPLL0_ACTIVE) == 0u &&
+		    __builtin_arm_rsr64("CNTVCT_EL0") < pll_until) {
+			__asm__ volatile ("yield");
+		}
+		gpll0_mode = mmio_r32(a505_gcc_va, A505_GCC_GPLL0_MODE);
+		if ((gpll0_mode & A505_GCC_GPLL0_ACTIVE) == 0u) {
+			snprintf(line, sizeof(line),
+			    "a505: GPLL0 not active (mode=0x%08x); leaving gfx3d on XO\n", gpll0_mode);
+			klog_msg(line);
+			return;
+		}
+	}
+
+	uint32_t cfg = pre_cfg & ~(A505_GCC_RCG_SRC_SEL_MASK | A505_GCC_RCG_SRC_DIV_MASK);
+	cfg |= (src_sel << 8) | (pre_div & A505_GCC_RCG_SRC_DIV_MASK);
+	mmio_w32(a505_gcc_va, A505_GCC_GFX3D_CFG_RCGR, cfg);
+	mmio_w32(a505_gcc_va, GCC_GFX3D_CMD_RCGR, pre_cmd | A505_GCC_RCG_UPDATE);
+	uint64_t until = cntvct_deadline_ms(5u);
+	while ((mmio_r32(a505_gcc_va, GCC_GFX3D_CMD_RCGR) & A505_GCC_RCG_UPDATE) != 0u &&
+	    __builtin_arm_rsr64("CNTVCT_EL0") < until) {
+		__asm__ volatile ("yield");
+	}
+	post_cmd = mmio_r32(a505_gcc_va, GCC_GFX3D_CMD_RCGR);
+	post_cfg = mmio_r32(a505_gcc_va, A505_GCC_GFX3D_CFG_RCGR);
+	snprintf(line, sizeof(line),
+	    "a505: gfx3d clk -> %u MHz (gpll0=0x%08x cmd=0x%08x->0x%08x cfg=0x%08x->0x%08x)\n",
+	    actual_mhz, gpll0_mode, pre_cmd, post_cmd, pre_cfg, post_cfg);
+	klog_msg(line);
+}
+
 void
 hakios_a505_stop(void)
 {
@@ -706,6 +790,9 @@ hakios_a505_stop(void)
 	mmio_w32(a505_smmu_va, SMMU_SMR(0), 0u);
 	mmio_w32(a505_smmu_va, SMMU_S2CR(0), 0u);
 	mmio_w32(a505_smmu_va, a505_cb0_off + SMMU_CB_SCTLR, 0u);
+	if (a505_gcc_va != 0) {
+		a505_set_gfx3d_clk(19u);
+	}
 	hakios_barrier();
 	klog_msg("a505: stopped cleanly (SMMU bypass restored)\n");
 }
@@ -713,12 +800,15 @@ hakios_a505_stop(void)
 void
 hakios_a505_init(void)
 {
-	uint32_t enable = 0, probe_mode = 0;
+	uint32_t enable = 0, probe_mode = 0, target_mhz = 200u;
 	char line[200];
 
 	if (!PE_parse_boot_argn("adreno_a505", &enable, sizeof(enable)) || enable == 0) {
 		return;
 	}
+	(void)PE_parse_boot_argn("gpu_va", &gpu_va, sizeof(gpu_va));
+	(void)PE_parse_boot_argn("gpu_log", &gpu_log, sizeof(gpu_log));
+	(void)PE_parse_boot_argn("gpu_clk", &target_mhz, sizeof(target_mhz));
 	if (PE_parse_boot_argn("a5xx", &probe_mode, sizeof(probe_mode)) && probe_mode != 0) {
 		klog_msg("a505: adreno_a505=1 skipped because a5xx probe mode is active\n");
 		return;
@@ -734,6 +824,9 @@ hakios_a505_init(void)
 	}
 
 	bool cx_on = a5xx_gdsc_on(a505_gcc_va, GCC_OXILI_CX_GDSCR, "oxili_cx");
+	if (cx_on) {
+		a505_set_gfx3d_clk(target_mhz);
+	}
 	bool bgfx_on = cx_on && a5xx_cbcr_on(a505_gcc_va, GCC_BIMC_GFX_CBCR, GCC_CBCR_ENABLE,
 	    GCC_BIMC_GFX_CBCR, "bimc_gfx");
 	bool bgpu_on = cx_on && a5xx_cbcr_on(a505_gcc_va, GCC_BIMC_GPU_CBCR, GCC_CBCR_ENABLE,
