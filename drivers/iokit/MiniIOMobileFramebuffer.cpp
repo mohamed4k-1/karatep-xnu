@@ -1962,15 +1962,62 @@ IOMobileFramebuffer::copyPanelRows(uint32_t y0, uint32_t y1) const
 	for (uint32_t y = y0; y < y1; y++) {
 		volatile uint8_t * dst = (volatile uint8_t *) (fPanelBase + (size_t) y * fPanelRowBytes);
 		const uint8_t * src = fBackBuffer + (size_t) y * fRowBytes;
+		uint32_t x = 0;
 
 		if (dim >= 256) {
-			for (uint32_t x = 0; x < fPanelWidth; x++) {
+			/* Pack 8 BGRX pixels into 3 aligned 64-bit BGR24 stores (8x fewer panel writes). */
+			if ((((uintptr_t) dst | (uintptr_t) src) & 7u) == 0u) {
+				volatile uint64_t * dst64 = (volatile uint64_t *) dst;
+				const uint32_t * src32 = (const uint32_t *) src;
+				uint32_t blocks = fPanelWidth / 8u;
+
+				for (uint32_t b = 0; b < blocks; b++) {
+					uint64_t p0 = src32[0] & 0x00ffffffu;
+					uint64_t p1 = src32[1] & 0x00ffffffu;
+					uint64_t p2 = src32[2] & 0x00ffffffu;
+					uint64_t p3 = src32[3] & 0x00ffffffu;
+					uint64_t p4 = src32[4] & 0x00ffffffu;
+					uint64_t p5 = src32[5] & 0x00ffffffu;
+					uint64_t p6 = src32[6] & 0x00ffffffu;
+					uint64_t p7 = src32[7] & 0x00ffffffu;
+
+					dst64[0] = p0 | (p1 << 24) | ((p2 & 0x00ffffu) << 48);
+					dst64[1] = (p2 >> 16) | (p3 << 8) | (p4 << 32) | ((p5 & 0x0000ffu) << 56);
+					dst64[2] = (p5 >> 8) | (p6 << 16) | (p7 << 40);
+					dst64 += 3;
+					src32 += 8;
+				}
+				x = blocks * 8u;
+			}
+			for (; x < fPanelWidth; x++) {
 				dst[x * 3 + 0] = src[x * 4 + 0];        /* B */
 				dst[x * 3 + 1] = src[x * 4 + 1];        /* G */
 				dst[x * 3 + 2] = src[x * 4 + 2];        /* R */
 			}
 		} else {
-			for (uint32_t x = 0; x < fPanelWidth; x++) {
+			if ((((uintptr_t) dst | (uintptr_t) src) & 7u) == 0u) {
+				volatile uint64_t * dst64 = (volatile uint64_t *) dst;
+				const uint8_t * s = src;
+				uint32_t blocks = fPanelWidth / 8u;
+
+				for (uint32_t b = 0; b < blocks; b++) {
+					uint64_t p[8];
+
+					for (uint32_t i = 0; i < 8u; i++) {
+						uint64_t c0 = (uint64_t) ((s[i * 4 + 0] * dim) >> 8);
+						uint64_t c1 = (uint64_t) ((s[i * 4 + 1] * dim) >> 8);
+						uint64_t c2 = (uint64_t) ((s[i * 4 + 2] * dim) >> 8);
+						p[i] = c0 | (c1 << 8) | (c2 << 16);
+					}
+					dst64[0] = p[0] | (p[1] << 24) | ((p[2] & 0x00ffffu) << 48);
+					dst64[1] = (p[2] >> 16) | (p[3] << 8) | (p[4] << 32) | ((p[5] & 0x0000ffu) << 56);
+					dst64[2] = (p[5] >> 8) | (p[6] << 16) | (p[7] << 40);
+					dst64 += 3;
+					s += 32;
+				}
+				x = blocks * 8u;
+			}
+			for (; x < fPanelWidth; x++) {
 				dst[x * 3 + 0] = (uint8_t) ((src[x * 4 + 0] * dim) >> 8);
 				dst[x * 3 + 1] = (uint8_t) ((src[x * 4 + 1] * dim) >> 8);
 				dst[x * 3 + 2] = (uint8_t) ((src[x * 4 + 2] * dim) >> 8);
