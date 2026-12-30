@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   build-xnu:
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - name: Checkout repository
@@ -18,7 +18,7 @@ jobs:
         with:
           path: hakios
 
-      - name: Install build dependencies (ubuntu-24.04-arm + LLVM 20)
+      - name: Install build dependencies (free ubuntu-24.04)
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q \
@@ -35,7 +35,7 @@ jobs:
             sdks/iPhoneOS16.5.sdk
             xnu-12377-hakios-deps/stage1
             xnu-12377-hakios-deps/MacOSX26.5.sdk
-          key: hakios-deps-arm64-v1
+          key: hakios-deps-v1
 
       - name: Fetch iPhoneOS16.5.sdk (sparse)
         run: |
@@ -119,7 +119,7 @@ jobs:
           if-no-files-found: ignore
 
   build-touch-dylib:
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - name: Checkout repository
