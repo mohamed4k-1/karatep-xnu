@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   build-xnu:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-22.04
     timeout-minutes: 60
     steps:
       - name: Checkout repository
@@ -18,14 +18,22 @@ jobs:
         with:
           path: hakios
 
-      - name: Install build dependencies (free ubuntu-24.04)
+      - name: Install build dependencies (ubuntu-22.04 + LLVM 20)
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q \
-            build-essential git curl clang lld python3 perl xz-utils \
-            flex bison m4 autoconf automake gawk \
-            uuid-dev zlib1g-dev libssl-dev \
-            clang-20 lld-20 llvm-20
+            build-essential git curl lsb-release wget software-properties-common gnupg \
+            python3 perl xz-utils flex bison m4 autoconf automake gawk \
+            uuid-dev zlib1g-dev libssl-dev
+          if ! sudo apt-get install -y -q clang-20 lld-20 llvm-20; then
+            curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /etc/apt/trusted.gpg.d/apt.llvm.org.gpg
+            echo "deb http://apt.llvm.org/jammy/ llvm-toolchain-jammy-20 main" | sudo tee /etc/apt/sources.list.d/llvm-20.list
+            sudo apt-get update -q
+            sudo apt-get install -y -q clang-20 lld-20 llvm-20
+          fi
+          sudo ln -sf /usr/lib/llvm-20/bin/clang /usr/bin/clang
+          sudo ln -sf /usr/lib/llvm-20/bin/ld.lld /usr/bin/ld.lld
+          sudo ln -sf /usr/lib/llvm-20/bin/ld64.lld /usr/bin/ld64.lld
 
       - name: Cache iPhoneOS16.5.sdk
         id: cache-sdk
@@ -35,7 +43,7 @@ jobs:
             sdks/iPhoneOS16.5.sdk
             xnu-12377-hakios-deps/stage1
             xnu-12377-hakios-deps/MacOSX26.5.sdk
-          key: hakios-deps-v1
+          key: hakios-deps-22-v1
 
       - name: Fetch iPhoneOS16.5.sdk (sparse)
         run: |
@@ -119,7 +127,7 @@ jobs:
           if-no-files-found: ignore
 
   build-touch-dylib:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-22.04
     timeout-minutes: 15
     steps:
       - name: Checkout repository
@@ -130,7 +138,13 @@ jobs:
       - name: Install LLVM 20
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q git clang-20 lld-20 llvm-20
+          sudo apt-get install -y -q git curl gnupg
+          if ! sudo apt-get install -y -q clang-20 lld-20 llvm-20; then
+            curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /etc/apt/trusted.gpg.d/apt.llvm.org.gpg
+            echo "deb http://apt.llvm.org/jammy/ llvm-toolchain-jammy-20 main" | sudo tee /etc/apt/sources.list.d/llvm-20.list
+            sudo apt-get update -q
+            sudo apt-get install -y -q clang-20 lld-20 llvm-20
+          fi
 
       - name: Cache iPhoneOS16.5.sdk
         uses: actions/cache@v4
